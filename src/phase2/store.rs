@@ -1,0 +1,296 @@
+use crate::review::{Asset, Layout, Slice};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio_postgres::{Client, NoTls, Row};
+
+const SCHEMA: &str = "
+BEGIN;
+SELECT pg_advisory_xact_lock(7634701502);
+CREATE TABLE IF NOT EXISTS phase2_reviews (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    customer text NOT NULL,
+    drawing_id bigint REFERENCES dwg_drawings(id),
+    status text NOT NULL CHECK (status IN ('running','complete','partial','failed')),
+    report jsonb,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    CHECK ((status IN ('complete','partial')) = (report IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS phase2_reviews_customer ON phase2_reviews (customer, id DESC);
+COMMIT;
+";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Drawing {
+    pub id: i64,
+    pub unit_id: i64,
+    pub drawing_no: String,
+    pub revision: String,
+    pub review_status: String,
+    pub unit_no: String,
+    pub unit_kind: String,
+    pub size_bucket: String,
+    pub dwg_sha256: String,
+    pub step_sha256: String,
+    pub pipeline_version: i16,
+    pub feature_version: i16,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Benchmark {
+    pub drawing_id: i64,
+    pub drawing_no: String,
+    pub revision: String,
+    pub distance: f64,
+    pub image: Option<Asset>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Baseline {
+    pub metric: String,
+    pub sample_count: i32,
+    pub group_count: i32,
+    pub p10: f64,
+    pub p90: f64,
+}
+
+pub struct Case {
+    pub drawing: Drawing,
+    pub layouts: Vec<Layout>,
+    pub slices: Vec<Slice>,
+    pub metrics: Value,
+    pub omitted_layouts: Value,
+    pub benchmarks: Vec<Benchmark>,
+    pub baselines: Vec<Baseline>,
+}
+
+#[derive(Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub drawing_id: Option<i64>,
+    pub status: String,
+    pub report: Option<Value>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+pub async fn database(port: u16, password: &str) -> Result<Client> {
+    let (db, connection) = tokio_postgres::Config::new()
+        .host("127.0.0.1")
+        .port(port)
+        .user("appraiser")
+        .password(password)
+        .dbname("dwg_appraiser")
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect(NoTls)
+        .await?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            eprintln!("Phase 2 PostgreSQL connection ended: {error}");
+        }
+    });
+    Ok(db)
+}
+
+pub async fn initialize(db: &Client, customer: &str) -> Result<()> {
+    let locked: bool = db
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended('dwg-phase2:' || $1,0))",
+            &[&customer],
+        )
+        .await?
+        .get(0);
+    ensure!(
+        locked,
+        "Phase 2 already running for this customer in the selected database"
+    );
+    db.batch_execute(SCHEMA)
+        .await
+        .context("Initializing Phase 2 schema")?;
+    db.execute("UPDATE phase2_reviews SET status='failed', error='服务重启中断任务，可重新提交。', finished_at=now()
+                WHERE customer=$1 AND status='running'", &[&customer]).await?;
+    Ok(())
+}
+
+fn deserialize<T: DeserializeOwned>(row: &Row, key: &str) -> Result<T> {
+    let value: Value = row.try_get(key)?;
+    serde_json::from_value(value).with_context(|| format!("Invalid catalog JSON field {key}"))
+}
+
+pub async fn drawings(db: &Client, customer: &str) -> Result<Vec<Drawing>> {
+    db.query("SELECT jsonb_build_object('id',d.id,'unit_id',u.id,'drawing_no',d.drawing_no,'revision',d.revision,
+            'review_status',d.review_status,'unit_no',u.unit_no,'unit_kind',u.unit_kind,'size_bucket',u.size_bucket,
+            'dwg_sha256',d.dwg_sha256,'step_sha256',u.step_sha256,'pipeline_version',d.pipeline_version,'feature_version',u.feature_version) AS drawing
+        FROM dwg_drawings d JOIN cad_units u ON d.unit_id=u.id WHERE u.customer=$1 ORDER BY d.id DESC LIMIT 200",&[&customer]).await?
+        .iter().map(|row|deserialize(row,"drawing")).collect()
+}
+
+pub async fn load_case(
+    db: &Client,
+    customer: &str,
+    drawing_id: i64,
+    scope: &str,
+) -> Result<Option<Case>> {
+    let row=db.query_opt("WITH q AS (
+            SELECT d.id,d.drawing_no,d.revision,d.review_status,d.dwg_sha256,d.pipeline_version,d.metrics,d.assets,
+                u.id AS unit_id,u.step_sha256,u.unit_no,u.unit_kind,u.size_bucket,u.feature_version,u.features
+            FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$1 AND u.customer=$2
+        ), versions AS (
+            SELECT DISTINCT ON (u.unit_no) d.id AS drawing_id,d.drawing_no,d.revision,u.features <-> q.features AS distance
+            FROM q JOIN cad_units u ON u.customer=$2 AND u.unit_kind=q.unit_kind AND u.feature_version=q.feature_version AND u.unit_no<>q.unit_no
+            JOIN dwg_drawings d ON d.unit_id=u.id WHERE d.pipeline_version=q.pipeline_version AND d.review_status=$3
+            ORDER BY u.unit_no,d.ingested_at DESC,d.id DESC
+        ), nearest AS (SELECT * FROM versions ORDER BY distance,drawing_id LIMIT 3),
+        reference AS (
+            SELECT n.*, (SELECT mapping->'asset' FROM dwg_slices s WHERE s.drawing_id=n.drawing_id AND s.level='whole'
+                         ORDER BY layout,filename LIMIT 1) AS image FROM nearest n
+        )
+        SELECT to_jsonb(q) - 'features' - 'metrics' - 'assets' AS drawing, q.metrics,
+            q.assets->'layouts' AS layouts, coalesce(q.assets->'unrendered_layouts','[]'::jsonb) AS omitted_layouts,
+            coalesce((SELECT jsonb_agg(s.mapping ORDER BY s.layout, CASE s.level WHEN 'whole' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, s.filename)
+                      FROM dwg_slices s WHERE s.drawing_id=q.id),'[]'::jsonb) AS slices,
+            coalesce((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.distance,r.drawing_id) FROM reference r),'[]'::jsonb) AS benchmarks,
+            coalesce((SELECT jsonb_agg(jsonb_build_object('metric',b.metric,'sample_count',b.sample_count,'group_count',b.group_count,
+                         'p10',b.p10,'p90',b.p90) ORDER BY b.metric) FROM oem_baselines b WHERE b.customer=$2 AND b.scope=$3
+                         AND b.unit_kind=q.unit_kind AND b.size_bucket=q.size_bucket AND b.feature_version=q.feature_version
+                         AND b.pipeline_version=q.pipeline_version),'[]'::jsonb) AS baselines
+        FROM q",&[&drawing_id,&customer,&scope]).await?;
+    row.map(|row| {
+        Ok(Case {
+            drawing: deserialize(&row, "drawing")?,
+            layouts: deserialize(&row, "layouts")?,
+            slices: deserialize(&row, "slices")?,
+            metrics: row.try_get("metrics")?,
+            omitted_layouts: row.try_get("omitted_layouts")?,
+            benchmarks: deserialize(&row, "benchmarks")?,
+            baselines: deserialize(&row, "baselines")?,
+        })
+    })
+    .transpose()
+}
+
+pub async fn create_job(db: &Client, customer: &str, drawing: Option<i64>) -> Result<Option<i64>> {
+    let row = db.query_opt("INSERT INTO phase2_reviews (customer,drawing_id,status)
+        SELECT $1,$2::bigint,'running' WHERE $2::bigint IS NULL OR EXISTS (
+            SELECT FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$2 AND u.customer=$1
+        ) RETURNING id",&[&customer,&drawing]).await?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+pub async fn attach_drawing(db: &Client, customer: &str, job: i64, drawing: i64) -> Result<()> {
+    let updated=db.execute("UPDATE phase2_reviews SET drawing_id=$3 WHERE id=$1 AND customer=$2 AND status='running'
+         AND EXISTS (SELECT FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$3 AND u.customer=$2)", &[&job,&customer,&drawing]).await?;
+    ensure!(
+        updated == 1,
+        "Upload returned an invalid drawing for the current customer"
+    );
+    Ok(())
+}
+
+pub async fn finish(
+    db: &Client,
+    customer: &str,
+    id: i64,
+    status: &str,
+    report: Option<&Value>,
+    error: Option<&str>,
+) -> Result<()> {
+    let updated = db
+        .execute(
+            "UPDATE phase2_reviews SET status=$3,report=$4,error=$5,finished_at=now()
+        WHERE id=$1 AND customer=$2 AND status='running'",
+            &[&id, &customer, &status, &report, &error],
+        )
+        .await?;
+    ensure!(updated == 1, "Review job no longer running");
+    Ok(())
+}
+
+pub async fn job(db: &Client, customer: &str, id: i64) -> Result<Option<Job>> {
+    let row = db
+        .query_opt(
+            "SELECT id,drawing_id,status,report,error,created_at::text,finished_at::text
+        FROM phase2_reviews WHERE id=$1 AND customer=$2",
+            &[&id, &customer],
+        )
+        .await?;
+    Ok(row.map(|r| Job {
+        id: r.get(0),
+        drawing_id: r.get(1),
+        status: r.get(2),
+        report: r.get(3),
+        error: r.get(4),
+        created_at: r.get(5),
+        finished_at: r.get(6),
+    }))
+}
+
+pub async fn history(db: &Client, customer: &str) -> Result<Vec<Value>> {
+    let rows=db.query("SELECT jsonb_build_object('id',r.id,'drawing_id',r.drawing_id,'drawing_no',d.drawing_no,
+        'status',r.status,'created_at',r.created_at,'score',r.report->'score'->'total') FROM phase2_reviews r
+        LEFT JOIN dwg_drawings d ON d.id=r.drawing_id WHERE r.customer=$1 ORDER BY r.id DESC LIMIT 30",&[&customer]).await?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+pub struct Objects {
+    bucket: Box<s3::Bucket>,
+    namespace: String,
+}
+
+impl Objects {
+    pub fn new(customer: &str, bucket: &str, port: u16, secret: &str) -> Result<Self> {
+        let credentials =
+            s3::creds::Credentials::new(Some("appraiser"), Some(secret), None, None, None)?;
+        let bucket = s3::Bucket::new(
+            bucket,
+            s3::Region::Custom {
+                region: "us-east-1".into(),
+                endpoint: format!("http://127.0.0.1:{port}"),
+            },
+            credentials,
+        )?
+        .with_path_style();
+        let namespace = format!("{:x}", Sha256::digest(customer.as_bytes()))[..32].to_owned();
+        Ok(Self { bucket, namespace })
+    }
+
+    pub async fn read(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+        ensure!(
+            asset.bytes > 0 && asset.bytes <= limit,
+            "Stored asset exceeds its size limit"
+        );
+        ensure!(
+            asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid stored asset checksum"
+        );
+        let prefix = format!(
+            "{}/{}/{}.",
+            self.namespace,
+            &asset.sha256[..2],
+            asset.sha256
+        );
+        ensure!(
+            asset
+                .key
+                .strip_prefix(&prefix)
+                .is_some_and(|ext| matches!(ext, "json" | "png")),
+            "Asset outside authorized customer namespace"
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.bucket.get_object(&asset.key),
+        )
+        .await??;
+        let bytes = response.to_vec();
+        ensure!(
+            bytes.len() as u64 == asset.bytes
+                && format!("{:x}", Sha256::digest(&bytes)) == asset.sha256,
+            "Stored asset hash mismatch"
+        );
+        Ok(bytes)
+    }
+}

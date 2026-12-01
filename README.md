@@ -72,6 +72,50 @@ uv run --locked python -m phase1 --env-file $settings locate `
 
 `pilot` 用于技术试跑，`pending` 和 `rejected` 样件仅入库供追溯。客户基线与过审图检索默认取 `approved`。清单标记 `approved` 或 `rejected` 时须提供可追溯的 `approval_ref`。重导同一版本会保留已有审核结论，变更结论需在清单中给出审核状态和引用。查询返回覆盖状态，便于识别可用样本不足的分组。图框与标题栏候选应由制图员核验。外部图像、代理图元和当前渲染器无法投影的视口会在布局中标记。整页无法渲染时，图纸记录含对应布局名。客户正式验收应使用其出图链路的字体和绘图配置复核图面。
 
+## Phase 2 自动审查
+
+Phase 2 通过本机 Web 工作台审查目录中的图纸，也可上传配对的 STEP 和 DWG。Rust 服务读取 Phase 1 的图元和切片，应用规则、召回标杆并保存结果。图纸覆盖不足或视觉中断时，报告会列出待复核项和实际评分依据。
+
+在完成 Phase 1 存储初始化后，从仓库根目录启动，沿用 Phase 1 段配置的 `$converter` 和 `$settings`。Web 构建使用 Node.js 22.12 以上版本。
+
+```powershell
+uv sync --locked
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release --locked
+$env:PHASE2_CUSTOMER = 'public-orla'
+$env:PHASE2_REFERENCE_SCOPE = 'pilot'
+$env:PHASE2_DWG_CONVERTER = $converter
+.\target\release\phase2.exe --env-file $settings
+```
+
+工作台默认监听 `http://127.0.0.1:8092`，可通过 `PHASE2_PORT` 修改端口。每个进程使用一个客户范围。正式过审标杆使用 `approved` 范围，公开验证显式使用 `pilot`。服务在原 PostgreSQL 中创建 `phase2_reviews`，RustFS 继续提供相同内容寻址的图像。已有图纸可直接审查。
+
+配置 `PHASE2_DWG_CONVERTER` 后启用文件上传，每个文件上限 32 MiB。相同图号、版本和文件内容的上传会复用目录记录，保留其来源与审核状态。工作目录默认为 `.phase2`，可用 `PHASE2_WORK_DIR` 指定。本机导入的总时限由 `PHASE2_INGEST_SECONDS` 控制，默认 900 秒。超时任务保留在历史中，可重新提交。使用 Cargo 自定义目标时，用 `PHASE2_CORE_DIR` 指定含 Phase 1 Rust 程序的构建目录。
+
+默认规则在 `phase2/pilot-rules.json`。可用 `PHASE2_RULES` 指定有明确版本的客户规则，填写允许的图幅、出图比例、必填图层和标题栏属性，以及图元缺陷阈值。`title_block_names` 可列出一个或多个标题栏块，必填属性在指定块内汇总。省略块名时，规则按单个匹配度最高的属性块校验。默认试跑规则的必填图层和标题栏属性为空，报告将其标记为未配置。旧版图元清单缺少引线来源类型时，相关检查显示证据不足。可从 Phase 1 重新导入图纸获得新增元数据。
+
+### 本机视觉审查
+
+视觉服务支持回环地址的 OpenAI 兼容 Chat Completions 和 JSON Schema 输出。本地 `llama-server` 可用于加载支持图像输入的 Qwen3-VL 及对应投影模型。例如使用已下载的 GGUF 和 mmproj 启动服务后，在启动 Phase 2 前配置以下变量。
+
+```powershell
+$env:PHASE2_VISION_URL = 'http://127.0.0.1:8093/v1/chat/completions'
+$env:PHASE2_VISION_MODEL = 'qwen3-vl-2b-local'
+$env:PHASE2_VISION_PARALLEL = '2'
+$env:PHASE2_VISION_SECONDS = '45'
+```
+
+每个布局从整图、局部和视图各选一张可用的代表切片，按该顺序分配视觉预算。默认最多检查 5 张，每张至多返回 2 条候选。Rust 校验类别、归一化框和文本，按 CAD 布局坐标合并重复候选。代表切片超出预算或模型调用失败时，报告列出已完成的切片并按规则评分。标杆图像读取异常会列入待复核项，目标切片可继续审查并产生视觉分。模型候选需要制图员核验，P10/P90 仅作为比较依据。报告保留图纸哈希、规则内容和哈希、引擎版本、模型和提示词版本。
+
+### Web 与 JSON 接口
+
+- `GET /api/status` 返回服务设置及上传和视觉审查的启用状态。`GET /api/drawings` 显示当前客户的目录。
+- `POST /api/reviews` 接收 `{"drawing_id": 1}` 并返回报告 ID。`GET /api/reviews` 返回最近的审查历史。
+- `POST /api/uploads` 接收 `unit_no`、`revision`、`unit_kind`、`step`、`dwg` 的 multipart 表单，处理后进入相同审查流程。
+- `GET /api/reviews/{id}` 返回任务状态和 JSON 报告。工作台会自动刷新当前任务，可用 `/?review=<id>` 直接打开历史报告。
+- `GET /api/reviews/{id}/slices/{index}` 加载报告引用的图像。点击缺陷可高亮切片并查看布局坐标、可用的模型空间坐标和实体句柄。
+
 ## 验证
 
 ```powershell
