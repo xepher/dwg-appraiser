@@ -2,5 +2,9 @@
 /.venv/
 /.phase1/
 /.phase1*.env
+/.phase2/
+/.phase2*.env
+/web/dist/
+/web/node_modules/
 __pycache__/
 *.py[cod]
