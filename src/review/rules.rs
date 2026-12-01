@@ -25,6 +25,8 @@ pub struct Policy {
     pub required_title_fields: Vec<String>,
     #[serde(default)]
     pub title_block_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_space_exempt_rules: Vec<String>,
     pub max_text_overlaps: usize,
     pub max_leader_crossings: usize,
     pub max_outside_frame: usize,
@@ -58,17 +60,26 @@ impl Policy {
                 .all(|s| !s.trim().is_empty()),
             "Blank layer, title block or title field"
         );
+        ensure!(
+            self.model_space_exempt_rules.iter().all(|id| {
+                [FRAME, PAPER, SCALE, LAYERS, TITLE, OUTSIDE]
+                    .iter()
+                    .any(|rule| rule.id == id)
+            }),
+            "Model space exemptions must name structural, layer, title or frame-boundary rules"
+        );
         Ok(())
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Pass,
     Fail,
     Unavailable,
     NotConfigured,
+    NotApplicable,
 }
 
 #[derive(Serialize)]
@@ -244,9 +255,14 @@ fn known(passed: bool) -> Outcome {
     if passed { Outcome::Pass } else { Outcome::Fail }
 }
 
-fn frame_evidence(meta: &Layout) -> Vec<Evidence> {
-    meta.metrics
+fn valid_frame(metrics: &super::Metrics) -> Option<Bounds> {
+    metrics
         .frame_bounds
+        .filter(|bounds| bounds.valid() && bounds.area().is_finite() && bounds.area() > 0.0)
+}
+
+fn frame_evidence(meta: &Layout) -> Vec<Evidence> {
+    valid_frame(&meta.metrics)
         .into_iter()
         .map(|area| Evidence {
             area,
@@ -287,8 +303,10 @@ fn structural(
     policy: &Policy,
     slices: &[Slice],
     result: &mut RuleResult,
+    incomplete: bool,
 ) {
-    let frame = if meta.metrics.frame_bounds.is_some() {
+    let frame_bounds = valid_frame(&meta.metrics);
+    let frame = if frame_bounds.is_some() {
         Outcome::Pass
     } else {
         Outcome::Unavailable
@@ -297,7 +315,7 @@ fn structural(
         &meta.layout,
         FRAME,
         frame,
-        (json!(meta.metrics.frame_bounds), json!("rectangle")),
+        (json!(frame_bounds), json!("rectangle")),
         frame_evidence(meta),
         slices,
     );
@@ -307,18 +325,20 @@ fn structural(
                 || (w - b).abs() <= 2.0 && (h - a).abs() <= 2.0
         })
     };
+    let paper_size = meta
+        .metrics
+        .paper_mm
+        .filter(|size| size.iter().all(|value| value.is_finite() && *value > 0.0));
     let paper = if policy.paper_sizes_mm.is_empty() {
         Outcome::NotConfigured
     } else {
-        meta.metrics
-            .paper_mm
-            .map_or(Outcome::Unavailable, |size| known(paper_ok(size)))
+        paper_size.map_or(Outcome::Unavailable, |size| known(paper_ok(size)))
     };
     result.add(
         &meta.layout,
         PAPER,
         paper,
-        (json!(meta.metrics.paper_mm), json!(policy.paper_sizes_mm)),
+        (json!(paper_size), json!(policy.paper_sizes_mm)),
         frame_evidence(meta),
         slices,
     );
@@ -333,7 +353,7 @@ fn structural(
         .collect();
     let scale = if policy.scales.is_empty() {
         Outcome::NotConfigured
-    } else if scales.is_empty() {
+    } else if scales.is_empty() || (incomplete && bad.is_empty()) {
         Outcome::Unavailable
     } else {
         known(bad.is_empty())
@@ -366,12 +386,14 @@ fn structural(
             !meta
                 .metrics
                 .layers
-                .keys()
-                .any(|layer| layer.eq_ignore_ascii_case(name))
+                .iter()
+                .any(|(layer, count)| *count > 0 && layer.eq_ignore_ascii_case(name))
         })
         .collect();
     let layers = if policy.required_layers.is_empty() {
         Outcome::NotConfigured
+    } else if incomplete && !missing_layers.is_empty() {
+        Outcome::Unavailable
     } else {
         known(missing_layers.is_empty())
     };
@@ -417,6 +439,8 @@ fn structural(
         .collect();
     let title = if required.is_empty() {
         Outcome::NotConfigured
+    } else if incomplete && !missing_fields.is_empty() {
+        Outcome::Unavailable
     } else {
         known(missing_fields.is_empty())
     };
@@ -569,14 +593,9 @@ pub fn inspect(meta: &Layout, drawing: &Geometry, policy: &Policy, slices: &[Sli
         checks: vec![],
         findings: vec![],
     };
-    structural(meta, drawing, policy, slices, &mut result);
-    let (text, leader, outside) = geometry_counts(drawing, meta.metrics.frame_bounds);
-    let incomplete = meta.flags.iter().any(|flag| {
-        matches!(
-            flag.as_str(),
-            "unsupported_viewports" | "ambiguous_sheet_viewport" | "external_or_proxy_graphics"
-        )
-    });
+    let incomplete = meta.geometry_incomplete();
+    structural(meta, drawing, policy, slices, &mut result, incomplete);
+    let (text, leader, outside) = geometry_counts(drawing, valid_frame(&meta.metrics));
     for (rule, count, limit) in [
         (TEXT, Some(text), policy.max_text_overlaps),
         (LEADER, leader, policy.max_leader_crossings),
@@ -596,6 +615,14 @@ pub fn inspect(meta: &Layout, drawing: &Geometry, policy: &Policy, slices: &[Sli
             count.map_or_else(Vec::new, |n| n.evidence),
             slices,
         );
+    }
+    if meta.layout == "Model" {
+        let exempt = |rule: &str| policy.model_space_exempt_rules.iter().any(|id| id == rule);
+        for check in result.checks.iter_mut().filter(|check| exempt(check.rule)) {
+            check.outcome = Outcome::NotApplicable;
+            check.detail = "客户策略明确豁免模型空间的此项检查";
+        }
+        result.findings.retain(|finding| !exempt(&finding.category));
     }
     result
 }
@@ -622,6 +649,56 @@ mod tests {
             segments,
             text: None,
         }
+    }
+
+    #[test]
+    fn configured_exemptions_only_remove_model_space_checks() {
+        let mut policy: Policy =
+            serde_json::from_str(include_str!("../../phase2/pilot-rules.json")).unwrap();
+        policy.required_layers = vec!["OUTLINE".into()];
+        policy.required_title_fields = vec!["NUMBER".into()];
+        policy.model_space_exempt_rules = vec![
+            "frame".into(),
+            "paper".into(),
+            "scale".into(),
+            "outside_frame".into(),
+        ];
+        policy.validate().unwrap();
+        let drawing: Geometry = serde_json::from_value(json!({
+            "name":"Model", "entities":[], "inventory":{}, "attributes":[]
+        }))
+        .unwrap();
+        let mut layout: Layout = serde_json::from_value(json!({
+            "layout":"Model", "geometry":{"key":"x","sha256":"x","bytes":1},
+            "flags":["unsupported_viewports"],
+            "metrics":{"layers":{"OUTLINE":0},"frame_bounds":[0,0,10,0],"paper_mm":[0,297]}
+        }))
+        .unwrap();
+        let model = inspect(&layout, &drawing, &policy, &[]);
+        assert_eq!(
+            model
+                .checks
+                .iter()
+                .filter(|c| c.outcome == Outcome::NotApplicable)
+                .count(),
+            4
+        );
+        layout.layout = "Sheet".into();
+        let sheet = inspect(&layout, &drawing, &policy, &[]);
+        for name in ["frame", "paper", "layers", "title", "outside_frame"] {
+            assert_eq!(
+                sheet
+                    .checks
+                    .iter()
+                    .find(|check| check.rule == name)
+                    .unwrap()
+                    .outcome,
+                Outcome::Unavailable
+            );
+        }
+        assert!(sheet.findings.is_empty());
+        policy.model_space_exempt_rules.push("text_overlap".into());
+        assert!(policy.validate().is_err());
     }
 
     #[test]

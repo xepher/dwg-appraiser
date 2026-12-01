@@ -99,6 +99,8 @@ $env:PHASE2_DWG_CONVERTER = $converter
 
 默认规则在 `phase2/pilot-rules.json`。可用 `PHASE2_RULES` 指定有明确版本的客户规则，填写允许的图幅、出图比例、必填图层和标题栏属性，以及图元缺陷阈值。`title_block_names` 可列出一个或多个标题栏块，必填属性在指定块内汇总。省略块名时，规则按单个匹配度最高的属性块校验。默认试跑规则的必填图层和标题栏属性为空，报告将其标记为未配置。旧版图元清单缺少引线来源类型时，相关检查显示证据不足。可从 Phase 1 重新导入图纸获得新增元数据。
 
+`model_space_exempt_rules` 可声明只对 `Model` 布局豁免的规则，支持 `frame`、`paper`、`scale`、`layers`、`title`、`outside_frame`。自动标为 `not_applicable` 的项目从适用规则数中扣除。其他项目保留缺证据或未配置的原因。报告的 `score.assessment` 为 `scored`、`rules_reference` 或 `insufficient_evidence`。只有适用规则都有结论、所有布局都有覆盖且启用的视觉计分条件已满足时才给出总分。证据不足时仍可查看有效规则的参考分与已发现的缺陷。
+
 ### 本机视觉审查
 
 视觉服务支持回环地址的 OpenAI 兼容 Chat Completions 和 JSON Schema 输出。本地 `llama-server` 可用于加载支持图像输入的 Qwen3-VL 及对应投影模型。例如使用已下载的 GGUF 和 mmproj 启动服务后，在启动 Phase 2 前配置以下变量。
@@ -110,7 +112,7 @@ $env:PHASE2_VISION_PARALLEL = '2'
 $env:PHASE2_VISION_SECONDS = '45'
 ```
 
-每个布局从整图、局部和视图各选一张可用的代表切片，按该顺序分配视觉预算。默认最多检查 5 张，每张至多返回 2 条候选。Rust 校验类别、归一化框和文本，按 CAD 布局坐标合并重复候选。候选框覆盖切片面积超过一半时，会在同一时限内做一次定位复核。描述有效且仍缺少局部证据的候选在工作台显示为「视觉待定位」，可打开对应切片。描述缺失或无效时，切片标为审查不完整，同片有效候选仍会保留。代表切片超出预算、定位待复核或模型调用失败时，报告按规则评分。标杆图像读取异常会列入待复核项，目标切片可继续审查并产生视觉分。报告保留图纸哈希、规则内容和哈希、引擎版本、模型和提示词版本。
+每个布局从整图、局部和视图各选一张可用的代表切片，按该顺序分配视觉预算。默认最多检查 5 张，每张至多返回 2 条候选。超出半张切片的框在同一时限内做一次定位复查。当前视觉任务要求模型查找两类有机器证据的候选，即文字边界交叠和矩形视口交叠。Rust 将候选框映射到布局坐标并核验对应区域。同一对 CAD 实体的同一处证据只计一次。待定位或缺少机器证据的候选可打开原切片，作为覆盖提示保存。已核验缺陷按规则扣除视觉分，视觉覆盖不足时只展示已有证据支持的视觉参考分。可选标杆图像缺失时仍可审查目标。报告保留图纸哈希、规则内容和哈希、引擎版本、模型和提示词版本。
 
 ### Web 与 JSON 接口
 
@@ -120,7 +122,7 @@ $env:PHASE2_VISION_SECONDS = '45'
 - `GET /api/reviews/{id}` 返回任务状态和 JSON 报告。工作台会自动刷新当前任务，可用 `/?review=<id>` 直接打开历史报告。
 - `GET /api/reviews/{id}/slices/{index}` 加载报告引用的图像。点击缺陷可高亮切片并查看布局坐标、可用的模型空间坐标和实体句柄。
 
-### 正式验收
+### 固定评测集验收
 
 用 `approved` 标杆范围审查固定评测集。把 `GET /api/reviews/{id}` 的完整 JSON 保存到独立的评测目录，供工具利用任务开始和结束时间。制图员根据图纸填写人工确认的缺陷和告警对应关系，文件可放在仓库之外。
 
@@ -129,7 +131,7 @@ uv run --locked python -m phase2.acceptance prepare <报告目录> <标注文件
 uv run --locked python -m phase2.acceptance evaluate <标注文件.json>
 ```
 
-`--location-iou` 使用本次约定的区域重合阈值。每个样本填写 `annotation_ref` 和 `defects`，缺陷项含 `category`、`layout` 及可选的 `layout_bounds`。制图员在 `matches` 填写确认的一一对应关系，例如 `{"defect": 0, "finding": 0}`。索引从 0 开始，告警按报告 `findings`、各切片 `unlocalized` 的顺序连续编号。定位命中率以已匹配且提供定位标注的缺陷为分母。正面积框核验 IoU，规则输出点或线时核验是否落在标注区域内。确认命中的待定位告警计入召回，但其定位计为未命中。
+`--location-iou` 使用本次约定的区域重合阈值。每个样本填写 `annotation_ref` 和 `defects`，缺陷项含 `category`、`layout` 及可选的 `layout_bounds`。制图员在 `matches` 填写确认的一一对应关系，例如 `{"defect": 0, "finding": 0}`。索引从 0 开始，告警按报告 `findings`、各切片的 `unlocalized`、`unverified` 顺序连续编号。定位命中率以已匹配且提供定位标注的缺陷为分母。正面积框核验 IoU，规则输出点或线时核验是否落在标注区域内。确认命中的待定位告警计入召回，但其定位计为未命中。
 
 在 `baseline_review` 填写制图员核验记录的 `approval_ref`、抽查条目数 `checked` 和相符条目数 `agreed`。`workload_ref` 引用记录了硬件、并发、图纸规模、缓存条件和采样的验收记录，`latency_complexities` 列出本次纳入复杂图纸时延统计的 `complexity` 值。工具核对报告 SHA-256、带凭证的 Top-3 过审标杆、视觉覆盖、质量指标和时延。结果 `pass`、`fail`、`blocked` 的退出码分别为 0、1、2。命令用法错误的退出码为 64。缺失或无效的验收证据会在 JSON 中列出。
 

@@ -6,7 +6,7 @@ use super::{
 use crate::review::{
     self, Asset,
     rules::{self, Policy},
-    scoring,
+    scoring, visual_evidence,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -359,10 +359,15 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
         !case.layouts.is_empty() && !case.slices.is_empty(),
         "Drawing has no rendered layout or slices"
     );
+    let omitted_layouts = !case.omitted_layouts.as_array().is_some_and(Vec::is_empty);
+    let layouts_complete =
+        !omitted_layouts && !case.layouts.iter().any(review::Layout::geometry_incomplete);
     let slices = Arc::new(case.slices);
+    let verify_visual = app.vision.is_some();
     let inspect_rules = async {
         let mut checks = Vec::new();
         let mut findings = Vec::new();
+        let mut evidence = Vec::new();
         let mut coverage = Vec::new();
         let mut pending = Vec::new();
         for layout in case.layouts {
@@ -381,17 +386,23 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
                     .iter()
                     .map(|flag| json!({"reason":flag,"layout":layout.layout})),
             );
-            let inspected = tokio::task::spawn_blocking(move || {
+            let (inspected, visual) = tokio::task::spawn_blocking(move || {
                 let _slot = geometry_slot;
                 let result = rules::inspect(&layout, &geometry, &rules, &slices);
+                let visual = if verify_visual {
+                    visual_evidence::inspect(&layout, &geometry, &slices)
+                } else {
+                    Vec::new()
+                };
                 drop(geometry);
-                result
+                (result, visual)
             })
             .await?;
             checks.extend(inspected.checks);
             findings.extend(inspected.findings);
+            evidence.extend(visual);
         }
-        Ok::<_, anyhow::Error>((checks, findings, coverage, pending))
+        Ok::<_, anyhow::Error>((checks, findings, coverage, pending, evidence))
     };
     let inspect_vision = async {
         Ok::<_, anyhow::Error>(
@@ -404,23 +415,27 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
             .await,
         )
     };
-    let ((checks, mut findings, coverage, mut pending), (vision, visual)) =
+    let ((checks, mut findings, coverage, mut pending, evidence), mut vision) =
         tokio::try_join!(inspect_rules, inspect_vision)?;
+    let visual = vision::verify(&mut vision, &evidence, &slices);
     let score = scoring::score(
         &checks,
+        layouts_complete,
         vision.status == "complete",
         visual.len(),
         &app.policy,
     );
     findings.extend(visual);
     pending.extend(vision.issues.iter().map(|reason| json!({"reason":reason})));
-    pending.extend(checks.iter().filter(|check|check.outcome==rules::Outcome::Unavailable)
-        .map(|check|json!({"reason":"check_unavailable","layout":check.layout,"rule":check.rule})));
-    if case
-        .omitted_layouts
-        .as_array()
-        .is_some_and(|x| !x.is_empty())
-    {
+    for check in &checks {
+        let reason = match check.outcome {
+            rules::Outcome::Unavailable => "check_unavailable",
+            rules::Outcome::NotConfigured => "check_not_configured",
+            _ => continue,
+        };
+        pending.push(json!({"reason":reason,"layout":check.layout,"rule":check.rule}));
+    }
+    if omitted_layouts {
         pending.push(json!({"reason":"unrendered_layouts"}));
     }
     let baselines = case

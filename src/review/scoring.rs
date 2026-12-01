@@ -1,16 +1,20 @@
 use super::{
-    Slice, locate_vision,
-    rules::{Check, Finding, Outcome, Policy},
+    Location, Slice, locate_vision,
+    rules::{Check, Outcome, Policy},
+    visual_evidence::VisualClaim,
 };
 use crate::geometry::Bounds;
-use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+
+pub const REASON_LENGTH: usize = 65;
+pub const SUGGESTION_LENGTH: usize = 55;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     pub category: VisualCategory,
+    #[serde(default)]
+    pub claim: VisualClaim,
     pub box_normalized: [f64; 4],
     pub reason: String,
     pub suggestion: String,
@@ -28,14 +32,30 @@ impl Candidate {
     }
 
     pub fn has_evidence(&self) -> bool {
-        [&self.reason, &self.suggestion].into_iter().all(|text| {
-            let text = text.trim();
-            !text.is_empty() && text.chars().count() <= 400
-        })
+        [
+            (&self.reason, REASON_LENGTH),
+            (&self.suggestion, SUGGESTION_LENGTH),
+        ]
+        .into_iter()
+        .all(|(text, limit)| !text.trim().is_empty() && text.chars().count() <= limit)
+    }
+
+    pub fn can_verify(&self) -> bool {
+        self.category.supports(self.claim)
     }
 
     pub fn needs_localization(&self) -> bool {
         !self.has_normalized_box() || self.bounds().area() > 0.5
+    }
+
+    pub fn location(&self, slice_id: usize, slices: &[Slice]) -> Option<Location> {
+        let slice = slices.get(slice_id)?;
+        if self.needs_localization() || !self.has_evidence() {
+            return None;
+        }
+        let [a, b, c, d] = self.box_normalized;
+        let [w, h] = [f64::from(slice.width), f64::from(slice.height)];
+        locate_vision(slice_id, Bounds([a * w, b * h, c * w, d * h]), slices)
     }
 }
 
@@ -48,75 +68,34 @@ pub enum VisualCategory {
 }
 
 impl VisualCategory {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::LayoutBalance => "layout_balance",
             Self::AnnotationDensity => "annotation_density",
             Self::LocalDetail => "local_detail",
         }
     }
-}
 
-pub fn visual_findings(
-    slice_id: usize,
-    candidates: &[Candidate],
-    slices: &[Slice],
-) -> Result<Vec<Finding>> {
-    ensure!(candidates.len() <= 8, "Too many model findings");
-    let slice = slices
-        .get(slice_id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown target slice"))?;
-    candidates
-        .iter()
-        .map(|item| {
-            ensure!(item.has_normalized_box(), "Invalid normalized model box");
-            ensure!(item.has_evidence(), "Model finding lacks bounded evidence");
-            let [a, b, c, d] = item.box_normalized;
-            let w = f64::from(slice.width);
-            let h = f64::from(slice.height);
-            let area = Bounds([a * w, b * h, c * w, d * h]);
-            let location = locate_vision(slice_id, area, slices)
-                .ok_or_else(|| anyhow::anyhow!("Invalid model box"))?;
-            Ok(Finding {
-                category: item.category.label().to_string(),
-                source: "vision",
-                layout: slice.layout.clone(),
-                handles: vec![],
-                reason: item.reason.trim().to_owned(),
-                suggestion: item.suggestion.trim().to_owned(),
-                location: Some(location),
-                actual: json!({"candidate":true}),
-            })
-        })
-        .collect()
-}
-
-pub fn merge_visual(items: impl IntoIterator<Item = Finding>) -> Vec<Finding> {
-    let mut result: Vec<Finding> = Vec::new();
-    for item in items {
-        if result.iter().any(|other| {
-            if item.category != other.category || item.layout != other.layout {
-                return false;
-            }
-            item.location
-                .as_ref()
-                .zip(other.location.as_ref())
-                .is_some_and(|(a, b)| {
-                    let x = a.layout_bounds;
-                    let y = b.layout_bounds;
-                    x.intersection(y).is_some_and(|overlap| {
-                        let area = overlap.area();
-                        area > 0.0
-                            && (area / (x.area() + y.area() - area) >= 0.45
-                                || area / x.area().min(y.area()) >= 0.80)
-                    })
-                })
-        }) {
-            continue;
-        }
-        result.push(item);
+    pub(super) fn supports(self, claim: VisualClaim) -> bool {
+        matches!(
+            (self, claim),
+            (
+                Self::AnnotationDensity | Self::LocalDetail,
+                VisualClaim::TextBoundsOverlap
+            ) | (
+                Self::LayoutBalance | Self::LocalDetail,
+                VisualClaim::ViewportOverlap
+            )
+        )
     }
-    result
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assessment {
+    Scored,
+    RulesReference,
+    InsufficientEvidence,
 }
 
 #[derive(Serialize)]
@@ -124,14 +103,19 @@ pub struct Score {
     pub total: Option<u8>,
     pub rules: Option<u8>,
     pub vision: Option<u8>,
+    pub vision_complete: bool,
     pub checked: usize,
+    pub applicable: usize,
     pub unavailable: usize,
     pub not_configured: usize,
+    pub not_applicable: usize,
+    pub assessment: Assessment,
     pub basis: &'static str,
 }
 
 pub fn score(
     checks: &[Check],
+    layouts_complete: bool,
     visual_complete: bool,
     visual_count: usize,
     policy: &Policy,
@@ -152,12 +136,28 @@ pub fn score(
         .sum::<u32>();
     let rules =
         (available > 0).then(|| (100.0 * f64::from(earned) / f64::from(available)).round() as u8);
-    let vision = visual_complete.then(|| {
+    // The partial value reflects confirmed deductions and excludes unverified candidates.
+    let vision = (visual_complete || visual_count > 0).then(|| {
         100usize.saturating_sub(
             visual_count.saturating_mul(usize::from(policy.visual_points_per_finding)),
         ) as u8
     });
-    let total = rules.map(|points| {
+    let count = |outcome| {
+        checks
+            .iter()
+            .filter(|check| check.outcome == outcome)
+            .count()
+    };
+    let not_applicable = count(Outcome::NotApplicable);
+    let applicable = checks.len() - not_applicable;
+    let can_score =
+        layouts_complete && checked == applicable && (policy.visual_weight == 0 || visual_complete);
+    let assessment = match rules {
+        Some(_) if can_score => Assessment::Scored,
+        Some(_) => Assessment::RulesReference,
+        None => Assessment::InsufficientEvidence,
+    };
+    let total = rules.filter(|_| can_score).map(|points| {
         vision.map_or(points, |v| {
             let weight = u16::from(policy.visual_weight);
             ((u16::from(points) * (100 - weight) + u16::from(v) * weight + 50) / 100) as u8
@@ -167,16 +167,14 @@ pub fn score(
         total,
         rules,
         vision,
+        vision_complete: visual_complete,
         checked,
-        unavailable: checks
-            .iter()
-            .filter(|c| c.outcome == Outcome::Unavailable)
-            .count(),
-        not_configured: checks
-            .iter()
-            .filter(|c| c.outcome == Outcome::NotConfigured)
-            .count(),
-        basis: if vision.is_some() && policy.visual_weight > 0 {
+        applicable,
+        unavailable: count(Outcome::Unavailable),
+        not_configured: count(Outcome::NotConfigured),
+        not_applicable,
+        assessment,
+        basis: if total.is_some() && vision.is_some() && policy.visual_weight > 0 {
             "rules_and_vision"
         } else {
             "rules_only"
@@ -188,6 +186,7 @@ pub fn score(
 mod tests {
     use super::*;
     use crate::review::Asset;
+    use serde_json::json;
 
     fn slice(file: &str, offset: f64) -> Slice {
         Slice {
@@ -209,26 +208,33 @@ mod tests {
     }
 
     #[test]
-    fn vision_validates_boxes_and_merges_across_overlapping_slices_in_cad_space() {
+    fn vision_validates_boxes_and_maps_each_slice_to_cad_space() {
         let slices = [slice("a", 0.0), slice("b", 10.0)];
         let candidate = |box_normalized| Candidate {
             category: VisualCategory::LayoutBalance,
+            claim: VisualClaim::ViewportOverlap,
             box_normalized,
             reason: "reason".into(),
             suggestion: "fix".into(),
         };
-        let a = visual_findings(0, &[candidate([0.2, 0.3, 0.4, 0.5])], &slices).unwrap();
-        let b = visual_findings(1, &[candidate([0.1, 0.3, 0.3, 0.5])], &slices).unwrap();
-        let found = merge_visual(a.into_iter().chain(b));
-        assert_eq!(found.len(), 1);
-        let loc = found[0].location.as_ref().unwrap();
-        assert_eq!(loc.layout_bounds, Bounds([20.0, 50.0, 40.0, 70.0]));
-        assert_eq!(loc.model_bounds, Some(Bounds([105.0, -73.0, 145.0, -33.0])));
-        assert!(visual_findings(0, &[candidate([0.2, 0.3, 1.1, 0.5])], &slices).is_err());
+        let a = candidate([0.2, 0.3, 0.4, 0.5])
+            .location(0, &slices)
+            .unwrap();
+        let b = candidate([0.1, 0.3, 0.3, 0.5])
+            .location(1, &slices)
+            .unwrap();
+        assert_eq!(a.layout_bounds, b.layout_bounds);
+        assert_eq!(a.layout_bounds, Bounds([20.0, 50.0, 40.0, 70.0]));
+        assert_eq!(a.model_bounds, Some(Bounds([105.0, -73.0, 145.0, -33.0])));
+        assert!(
+            candidate([0.2, 0.3, 1.1, 0.5])
+                .location(0, &slices)
+                .is_none()
+        );
     }
 
     #[test]
-    fn incomplete_vision_and_unknown_rules_do_not_deduct_points() {
+    fn score_distinguishes_missing_rules_exemptions_and_incomplete_layouts() {
         let check = |outcome| Check {
             outcome,
             rule: "test",
@@ -244,11 +250,47 @@ mod tests {
             check(Outcome::Pass),
             check(Outcome::Fail),
             check(Outcome::Unavailable),
+            check(Outcome::Unavailable),
+            check(Outcome::Unavailable),
+            check(Outcome::Unavailable),
+            check(Outcome::NotConfigured),
+            check(Outcome::NotConfigured),
         ];
-        let partial = score(&checks, false, 3, &policy);
-        assert_eq!(partial.total, Some(50));
-        assert_eq!(partial.vision, None);
-        assert_eq!(partial.unavailable, 1);
-        assert_eq!(score(&checks, true, 2, &policy).total, Some(54));
+        let partial = score(&checks, true, false, 3, &policy);
+        assert_eq!(partial.assessment, Assessment::RulesReference);
+        assert_eq!((partial.checked, partial.applicable), (2, 8));
+        assert_eq!(partial.rules, Some(50));
+        assert_eq!(partial.total, None);
+        assert_eq!(partial.vision, Some(55));
+        assert!(!partial.vision_complete);
+        assert_eq!(score(&checks, true, false, 0, &policy).vision, None);
+        assert_eq!(partial.unavailable, 4);
+        assert_eq!(score(&checks, true, true, 2, &policy).total, None);
+
+        let known = [
+            check(Outcome::Pass),
+            check(Outcome::Fail),
+            check(Outcome::NotApplicable),
+        ];
+        let complete = score(&known, true, true, 2, &policy);
+        assert_eq!(complete.total, Some(54));
+        assert_eq!(complete.assessment, Assessment::Scored);
+        assert_eq!(
+            (
+                complete.checked,
+                complete.applicable,
+                complete.not_applicable
+            ),
+            (2, 2, 1)
+        );
+        assert_eq!(score(&known, false, true, 2, &policy).total, None);
+        assert_eq!(score(&known, true, false, 2, &policy).total, None);
+        assert_eq!(
+            score(&[check(Outcome::NotApplicable)], true, true, 0, &policy).assessment,
+            Assessment::InsufficientEvidence
+        );
+        let mut rules_only = policy;
+        rules_only.visual_weight = 0;
+        assert_eq!(score(&known, true, false, 0, &rules_only).total, Some(50));
     }
 }

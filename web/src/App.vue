@@ -6,14 +6,16 @@ const labels: Record<string, string> = {
   frame: '图框', paper: '图幅', scale: '出图比例', layers: '必填图层', title: '标题栏',
   text_overlap: '文字压线', leader_crossing: '引线交叉', outside_frame: '图元越界',
   layout_balance: '视图排布', annotation_density: '标注可读性', local_detail: '局部表达',
-  whole: '整图', view: '视图', detail: '局部', complete: '已完成', partial: '待复核', running: '审查中',
+  whole: '整图', view: '视图', detail: '局部', complete: '已完成', partial: '部分完成', running: '审查中',
   failed: '失败', disabled: '未启用', pass: '通过', fail: '发现问题', unavailable: '证据不足',
-  not_configured: '未配置', no_matches: '暂无同类标杆', pilot: '试跑样件', approved: '过审样件',
+  scored: '可评分', rules_reference: '仅规则参考', insufficient_evidence: '证据不足',
+  not_configured: '未配置', not_applicable: '不适用', no_matches: '暂无同类标杆', pilot: '试跑样件', approved: '过审样件',
   within_reference: '区间内', outside_reference: '区间外', insufficient_samples: '样本不足',
   vision_not_configured: '视觉模型未配置', vision_slices_pending_review: '部分视觉切片待复核',
   reference_image_unavailable: '标杆图像读取失败', some_layouts_outside_vision_budget: '部分布局未进入视觉预算',
-  some_slices_outside_vision_budget: '部分代表切片超出视觉预算', vision_location_needs_review: '部分视觉候选需要人工定位',
-  no_target_slices: '缺少可用视觉切片', check_unavailable: '规则证据不足', unrendered_layouts: '存在未渲染布局',
+  some_slices_outside_vision_budget: '部分代表切片超出视觉预算', vision_location_needs_review: '部分视觉候选未能定位',
+  vision_evidence_unverified: '部分视觉候选缺少 CAD 证据',
+  no_target_slices: '缺少可用视觉切片', check_unavailable: '规则证据不足', check_not_configured: '规则未配置', unrendered_layouts: '存在未渲染布局',
   font_substitution_possible: '部分字体可能已被替换', external_or_proxy_graphics: '存在外部参照或代理图元',
   unsupported_viewports: '部分视口无法渲染', ambiguous_sheet_viewport: '图纸空间视口不明确',
   non_rectangular_viewport_clip: '视口采用非矩形裁剪',
@@ -58,12 +60,17 @@ const overlay = computed(() => {
   return { left: `${x0 / current.width * 100}%`, top: `${y0 / current.height * 100}%`,
     width: `${(x1 - x0) / current.width * 100}%`, height: `${(y1 - y0) / current.height * 100}%` };
 });
-const unlocalized = computed(() => report.value?.vision.results.flatMap((result) =>
-  (result.unlocalized ?? []).map((item) => ({ ...item, sliceId: result.slice_id }))) ?? []);
+const unresolvedVisual = computed(() => report.value?.vision.results.flatMap((result) => [
+  ...(result.unlocalized ?? []).map((item) => ({ ...item, sliceId: result.slice_id, status: '视觉待定位' })),
+  ...(result.unverified ?? []).map((item) => ({ ...item, sliceId: result.slice_id, status: '视觉未核实' })),
+]) ?? []);
 const imageWidth = computed(() => slice.value && (zoom.value
   ? `${slice.value.width}px` : `min(100%, ${Math.round(590 * slice.value.width / slice.value.height)}px)`));
 const running = computed(() => job.value?.status === 'running');
-const tones: Record<string, string> = { complete: 'ok', partial: 'warn', failed: 'danger', running: 'working' };
+const tones: Record<string, string> = {
+  complete: 'ok', scored: 'ok', partial: 'warn', rules_reference: 'warn',
+  insufficient_evidence: 'warn', failed: 'danger', running: 'working',
+};
 const statusTone = (status: string) => tones[status] ?? 'neutral';
 const format = (value: unknown): string => {
   if (value === null || value === undefined) return '—';
@@ -254,10 +261,15 @@ onBeforeUnmount(() => { selectionToken += 1; });
       <div v-else-if="job?.status === 'failed'" class="state-panel"><h2>审查失败</h2><p>{{ job.error }}</p></div>
       <template v-else-if="report">
         <section class="score-strip" aria-label="审查摘要">
-          <div class="score-primary"><span class="metric-label">总分</span><strong>{{ report.score.total ?? '—' }}</strong><span class="score-max">/ 100</span><span class="badge" :class="statusTone(report.status)">{{ label(report.status) }}</span><small class="score-basis">{{ report.score.basis === 'rules_and_vision' ? '依据规则与视觉' : '依据规则' }}</small></div>
-          <div><span class="metric-label">规则得分</span><b>{{ report.score.rules ?? '—' }}</b></div>
-          <div><span class="metric-label">视觉得分</span><b>{{ report.score.vision ?? '—' }}</b></div>
-          <div><span class="metric-label">有效规则</span><b>{{ report.score.checked }} / {{ report.checks.length }}</b></div>
+          <div class="score-primary">
+            <span class="metric-label">总分</span><strong>{{ report.score.total ?? '—' }}</strong>
+            <span v-if="report.score.total != null" class="score-max">/ 100</span>
+            <span class="badge" :class="statusTone(report.score.assessment ?? report.status)">{{ label(report.score.assessment ?? report.status) }}</span>
+            <small v-if="report.score.total != null" class="score-basis">{{ report.score.basis === 'rules_and_vision' ? '依据规则与视觉' : '依据规则' }}</small>
+          </div>
+          <div><span class="metric-label">{{ report.score.assessment === 'rules_reference' ? '规则参考分' : '规则得分' }}</span><b>{{ report.score.rules ?? '—' }}</b></div>
+          <div><span class="metric-label">{{ report.score.vision_complete === false && report.score.vision !== null ? '视觉参考分' : '视觉得分' }}</span><b>{{ report.score.vision ?? '—' }}</b></div>
+          <div><span class="metric-label">有效 / 适用规则</span><b>{{ report.score.checked }} / {{ report.score.applicable ?? report.checks.length }}</b></div>
           <div><span class="metric-label">本次审查</span><b>{{ (report.elapsed_ms / 1000).toFixed(1) }} 秒</b></div>
         </section>
         <div class="report-grid">
@@ -293,20 +305,20 @@ onBeforeUnmount(() => { selectionToken += 1; });
               <div class="inline-note">
                 视觉审查 · {{ label(report.vision.status) }}<template v-if="report.vision.planned"> ·
                   已分析 {{ report.vision.results.filter((item) => item.status === 'complete').length }}/{{ report.vision.eligible ?? report.vision.planned }} 张代表切片
-                </template><template v-if="unlocalized.length"> · {{ unlocalized.length }} 项待定位</template>
+                </template><template v-if="unresolvedVisual.length"> · {{ unresolvedVisual.length }} 项未核实</template>
               </div>
-              <p v-if="report.findings.length === 0 && unlocalized.length === 0" class="panel-empty">已完成的检查未发现缺陷。</p>
+              <p v-if="report.findings.length === 0 && unresolvedVisual.length === 0" class="panel-empty">已完成的检查未发现缺陷。</p>
               <button v-for="(item, index) in report.findings" :key="index" class="finding" :aria-pressed="activeFinding === index" @click="showFinding(index)">
-                <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>{{ item.source === 'rule' ? '规则' : '视觉候选' }}</small></span>
+                <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>{{ item.source === 'rule' ? '规则' : report.score.vision_complete === undefined ? '视觉候选' : '视觉已核实' }}</small></span>
                 <span>{{ item.reason }}</span><small>{{ item.suggestion }}</small>
               </button>
-              <button v-for="(item, index) in unlocalized" :key="`unlocalized-${index}`" class="finding" @click="previewUnlocalized(item.sliceId)">
-                <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>视觉待定位</small></span>
+              <button v-for="(item, index) in unresolvedVisual" :key="`unresolved-${index}`" class="finding" @click="previewUnlocalized(item.sliceId)">
+                <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>{{ item.status }}</small></span>
                 <span>{{ item.reason }}</span><small>{{ item.suggestion }}</small>
               </button>
             </div>
             <div v-else-if="tab === 'checks'" class="panel-content" role="tabpanel">
-              <div class="inline-note">规则 {{ report.policy.version }} · {{ report.pending_review.length }} 项待复核</div>
+              <div class="inline-note">规则 {{ report.policy.version }} · {{ report.pending_review.length }} 项覆盖提示</div>
               <ul v-if="report.pending_review.length" class="pending-list">
                 <li v-for="(item, index) in report.pending_review" :key="index">
                   {{ [item.layout, item.rule && label(item.rule), label(item.reason)].filter(Boolean).join(' · ') }}

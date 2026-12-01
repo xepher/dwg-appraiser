@@ -1,11 +1,12 @@
 pub mod rules;
 pub mod scoring;
+pub mod visual_evidence;
 
 use crate::geometry::{Affine, Bounds, Segment, inverse};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
-pub const ENGINE_VERSION: &str = "phase2-3";
+pub const ENGINE_VERSION: &str = "phase2-4";
 const MAX_LAYOUT_ENTITIES: usize = 200_000;
 const MAX_LAYOUT_SEGMENTS: usize = 6_000_000;
 const MAX_ENTITY_SEGMENTS: usize = 200_000;
@@ -165,6 +166,17 @@ pub struct Layout {
     pub geometry: Asset,
     pub flags: Vec<String>,
     pub metrics: Metrics,
+}
+
+impl Layout {
+    pub fn geometry_incomplete(&self) -> bool {
+        self.flags.iter().any(|flag| {
+            matches!(
+                flag.as_str(),
+                "unsupported_viewports" | "ambiguous_sheet_viewport" | "external_or_proxy_graphics"
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

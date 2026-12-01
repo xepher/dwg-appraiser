@@ -144,6 +144,6 @@ def render_png(player, bounds, paper, path):
     axes.set(xlim=(bounds[0], bounds[2]), ylim=(bounds[1], bounds[3]), aspect="auto")
     axes.set_axis_off()
     axes.set_position((0, 0, 1, 1))
-    canvas.print_png(path)
+    canvas.print_png(path, pil_kwargs={"compress_level": 1})
     width, height = canvas.get_width_height()
     return {"bounds": bounds, "width": width, "height": height, "target_dpi": TARGET_DPI}

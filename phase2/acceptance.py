@@ -87,12 +87,15 @@ def quality(counts):
 def report_alerts(report, vision):
     findings = list(rows(report.get("findings"), "report findings"))
     for result in rows(vision.get("results"), "visual results"):
-        pending = rows(result.get("unlocalized", []), "unlocalized visual alerts")
+        pending = [
+            *rows(result.get("unlocalized", []), "unlocalized visual alerts"),
+            *rows(result.get("unverified", []), "unverified visual alerts"),
+        ]
         if pending:
             slices = rows(report.get("slices"), "report slices")
             index = result.get("slice_id")
             if type(index) is not int or not 0 <= index < len(slices):
-                raise ValueError("Unlocalized visual alert has an invalid slice ID")
+                raise ValueError("Pending visual alert has an invalid slice ID")
             findings.extend(dict(alert, location=None, layout=slices[index]["layout"]) for alert in pending)
     return findings
 

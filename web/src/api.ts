@@ -45,13 +45,28 @@ export interface Report {
   status: string;
   drawing: Drawing;
   policy: { version: string };
-  score: { total: number | null; rules: number | null; vision: number | null; checked: number; unavailable: number; basis: string };
+  score: {
+    total: number | null;
+    rules: number | null;
+    vision: number | null;
+    vision_complete?: boolean;
+    checked: number;
+    applicable?: number;
+    unavailable: number;
+    assessment?: 'scored' | 'rules_reference' | 'insufficient_evidence';
+    basis: string;
+  };
   findings: Finding[];
   slices: Slice[];
   checks: { rule: string; outcome: string; layout: string; actual: unknown; expected: unknown }[];
   vision: {
     status: string; model: string | null; eligible?: number; planned: number;
-    results: { status: string; slice_id: number; unlocalized?: { category: string; reason: string; suggestion: string }[] }[];
+    results: {
+      status: string;
+      slice_id: number;
+      unlocalized?: { category: string; reason: string; suggestion: string }[];
+      unverified?: { category: string; reason: string; suggestion: string }[];
+    }[];
     issues: string[];
   };
   benchmark_scope: string;
