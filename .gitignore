@@ -1,0 +1,6 @@
+/target/
+/.venv/
+/.phase1/
+/.phase1*.env
+__pycache__/
+*.py[cod]

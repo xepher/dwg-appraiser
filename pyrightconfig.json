@@ -1,0 +1,6 @@
+{
+  "include": ["phase1", "tests"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.12"
+}
