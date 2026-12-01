@@ -1,0 +1,12 @@
+{
+  "version": "pilot-1",
+  "paper_sizes_mm": [[210, 297], [297, 420], [420, 594], [594, 841], [841, 1189]],
+  "scales": [0.001, 0.002, 0.005, 0.01, 0.0125, 0.02, 0.025, 0.04, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 4, 5, 10],
+  "required_layers": [],
+  "required_title_fields": [],
+  "max_text_overlaps": 0,
+  "max_leader_crossings": 0,
+  "max_outside_frame": 0,
+  "visual_weight": 20,
+  "visual_points_per_finding": 15
+}

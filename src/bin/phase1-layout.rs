@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
+use dwg_appraiser_core::geometry::{Affine, Bounds, Point, interior_intersection, inverse};
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use rstar::{
-    AABB, RTree,
+    RTree,
     primitives::{GeomWithData, Rectangle},
 };
 use serde::{Deserialize, Serialize};
@@ -12,51 +13,7 @@ use std::io::{BufReader, stdout};
 use std::path::{Component, Path};
 
 const TEXT_KINDS: [&str; 4] = ["TEXT", "MTEXT", "ATTRIB", "ATTDEF"];
-type Point = [f64; 2];
-type Affine = [f64; 6];
 type SpatialIndex = RTree<GeomWithData<Rectangle<Point>, usize>>;
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-struct Bounds([f64; 4]);
-
-impl Bounds {
-    fn width(self) -> f64 {
-        self.0[2] - self.0[0]
-    }
-    fn height(self) -> f64 {
-        self.0[3] - self.0[1]
-    }
-    fn area(self) -> f64 {
-        self.width() * self.height()
-    }
-    fn valid(self) -> bool {
-        self.0.iter().all(|v| v.is_finite()) && self.width() >= 0.0 && self.height() >= 0.0
-    }
-    fn envelope(self) -> AABB<Point> {
-        let [x0, y0, x1, y1] = self.0;
-        AABB::from_corners([x0, y0], [x1, y1])
-    }
-    fn center(self) -> Point {
-        [
-            self.0[0] + self.width() / 2.0,
-            self.0[1] + self.height() / 2.0,
-        ]
-    }
-    fn expand(self, gap: f64) -> Self {
-        let [x0, y0, x1, y1] = self.0;
-        Self([x0 - gap, y0 - gap, x1 + gap, y1 + gap])
-    }
-    fn union(self, other: Self) -> Self {
-        let [x0, y0, x1, y1] = self.0;
-        let [a0, b0, a1, b1] = other.0;
-        Self([x0.min(a0), y0.min(b0), x1.max(a1), y1.max(b1)])
-    }
-    fn contains(self, other: Self) -> bool {
-        let [x0, y0, x1, y1] = self.0;
-        let [a0, b0, a1, b1] = other.0;
-        a0 >= x0 && b0 >= y0 && a1 <= x1 && b1 <= y1
-    }
-}
 
 #[derive(Deserialize)]
 struct Entity {
@@ -119,46 +76,6 @@ struct Slice {
     viewport: Option<String>,
     viewport_bounds: Option<Bounds>,
     layout_to_model: Option<Affine>,
-}
-
-fn inverse(a: Affine) -> Option<Affine> {
-    let [xx, xy, tx, yx, yy, ty] = a;
-    let d = xx * yy - xy * yx;
-    if !d.is_finite() || d == 0.0 {
-        return None;
-    }
-    let result = [
-        yy / d,
-        -xy / d,
-        (xy * ty - yy * tx) / d,
-        -yx / d,
-        xx / d,
-        (yx * tx - xx * ty) / d,
-    ];
-    result.iter().all(|x| x.is_finite()).then_some(result)
-}
-
-fn interior_intersection(bounds: Bounds, [from, to]: [Point; 2]) -> bool {
-    let width = bounds.width().min(bounds.height());
-    if width <= 0.0 {
-        return false;
-    }
-    let interior = bounds.expand(-width * 1e-6).0;
-    let (mut start, mut end) = (0.0_f64, 1.0_f64);
-    for axis in 0..2 {
-        let delta = to[axis] - from[axis];
-        if delta == 0.0 {
-            if !(interior[axis]..=interior[axis + 2]).contains(&from[axis]) {
-                return false;
-            }
-            continue;
-        }
-        let low = (interior[axis] - from[axis]) / delta;
-        let high = (interior[axis + 2] - from[axis]) / delta;
-        start = start.max(low.min(high));
-        end = end.min(low.max(high));
-    }
-    start <= end
 }
 
 fn frame_index(sheet: &Sheet) -> Option<usize> {
