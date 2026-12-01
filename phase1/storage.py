@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 
 PIPELINE_VERSION = 1
 FEATURE_VERSION = 1
+MACHINE_APPROVAL_PREFIX = "machine-v1:"
 
 
 def environment(path: Path | None) -> dict[str, str]:
@@ -85,6 +86,9 @@ class Objects:
 
 
 def store_sample(conn, sample, model, drawing, measurements, features, metrics, assets, slices, *, keep_existing=False):
+    approval = sample.get("approval_ref")
+    if isinstance(approval, str) and approval.startswith(MACHINE_APPROVAL_PREFIX):
+        raise ValueError("Machine approval requires a persisted verification result")
     with conn.transaction():
         unit_key = (sample["customer"], sample["unit_no"], sample["revision"], model["sha256"], features["version"])
         unit = conn.execute("""
@@ -119,7 +123,7 @@ def store_sample(conn, sample, model, drawing, measurements, features, metrics, 
             ON CONFLICT (unit_id, drawing_no, revision, dwg_sha256, pipeline_version)
             DO UPDATE SET source_ref = excluded.source_ref, metrics = excluded.metrics, assets = excluded.assets
             WHERE NOT %s
-            RETURNING id, review_status
+            RETURNING id, review_status, approval_ref
             """, (*drawing_key, sample["dwg_source"], sample["review_status"], sample.get("approval_ref"),
                    Jsonb(metrics), Jsonb(assets), keep_existing)).fetchone()
         if record is None and keep_existing:
@@ -133,8 +137,9 @@ def store_sample(conn, sample, model, drawing, measurements, features, metrics, 
             raise ValueError("Drawing write returned no id")
         status, approval_ref = sample["review_status"], sample.get("approval_ref")
         existing_decision = record["review_status"] in ("approved", "rejected")
+        revoked = record["review_status"] == "approved" and (record["approval_ref"] or "").startswith(MACHINE_APPROVAL_PREFIX)
         explicit_decision = status in ("approved", "rejected") and bool(approval_ref and approval_ref.strip())
-        if not existing_decision or explicit_decision:
+        if revoked or not existing_decision or explicit_decision:
             conn.execute("UPDATE dwg_drawings SET review_status = %s, approval_ref = %s WHERE id = %s",
                          (status, approval_ref, record["id"]))
         else:
@@ -146,4 +151,8 @@ def store_sample(conn, sample, model, drawing, measurements, features, metrics, 
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """, [(record["id"], s["layout"], s["file"], s["level"], s["asset"]["key"], s["width"],
                          s["height"], Jsonb(s)) for s in slices])
+        if revoked:
+            from phase1.catalog import rebuild_baselines
+
+            rebuild_baselines(conn, sample["customer"], "approved")
         return unit["id"], record["id"], status

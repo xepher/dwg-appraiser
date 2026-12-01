@@ -72,6 +72,8 @@ def init_schema(conn):
                 PRIMARY KEY (customer, unit_kind, size_bucket, scope, feature_version, pipeline_version, metric)
             );
 
+            ALTER TABLE oem_baselines ADD COLUMN IF NOT EXISTS policy_sha256 text;
+
             CREATE INDEX IF NOT EXISTS cad_units_customer_version ON cad_units (customer, feature_version, unit_kind);
             CREATE INDEX IF NOT EXISTS dwg_drawings_unit_status ON dwg_drawings (unit_id, review_status, pipeline_version);
             """)

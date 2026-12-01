@@ -122,6 +122,21 @@ $env:PHASE2_VISION_SECONDS = '45'
 - `GET /api/reviews/{id}` 返回任务状态和 JSON 报告。工作台会自动刷新当前任务，可用 `/?review=<id>` 直接打开历史报告。
 - `GET /api/reviews/{id}/slices/{index}` 加载报告引用的图像。点击缺陷可高亮切片并查看布局坐标、可用的模型空间坐标和实体句柄。
 
+### 无人验收与标杆准入
+
+`phase2.machine generate` 先生成 8 组可导入的 STEP/DWG，用 `dwg2dxf` 回读核对注入实体和关键几何，再保存带源文件及回读文件散列的 `truth.json`。其中 4 组为无缺陷对照，另外 4 组分别注入文字压线、引线交叉、越界和标题栏缺项。用输出的 `rules.json` 启动 Phase 2，按 `manifest.json` 导入后自动审查这批图纸。
+
+```powershell
+uv run --locked python -m phase2.machine generate <样件目录> --converter <dxf2dwg.exe> --decoder <dwg2dxf.exe> --customer <独立验收客户>
+uv run --locked python -m phase2.machine qualify --env-file $settings --customer <客户> --drawing-id <图纸ID> --policy <rules.json> --outline-layer OUTLINE
+uv run --locked python -m phase2.machine audit-baselines --env-file $settings --customer <客户> --policy <rules.json>
+uv run --locked python -m phase2.machine evaluate <truth.json> <报告目录> --location-iou 0.5
+```
+
+`qualify` 自动核对当前原件、图元清单、规则版本以及完整且无缺陷的检查结果，再检验指定图层的 DWG 边界是否与 STEP 的 XY 投影一致。当前准入范围是以毫米为单位的单个模型空间布局，以及能用轴对齐矩形边界核验的单个实心零件。这个范围的几何判定允许 0.01 毫米误差。校验通过后，在一个事务内保存带散列的 `machine-v1:` 凭证和过审状态，并更新批准样本的基线。覆盖原目录的重新导入会撤回旧机器凭证并刷新基线。基线重建只纳入当前策略和资产匹配的机器标杆，报告按基线记录中的策略版本读取。
+
+`audit-baselines` 从批准样本独立复算样本数、极值及 P10/P90，核对持久化的机器凭证。`evaluate` 用与合成原件散列对应的任务报告自动匹配告警，计算约定四类确定性缺陷的召回、误报和定位命中率，并要求返回三个机器标杆。接受质量门槛沿用 85% / 15% / 90%。该结果的范围是所列合成缺陷和参考样本，复杂装配和视觉语义另需实际证据。
+
 ### 固定评测集验收
 
 用 `approved` 标杆范围审查固定评测集。把 `GET /api/reviews/{id}` 的完整 JSON 保存到独立的评测目录，供工具利用任务开始和结束时间。制图员根据图纸填写人工确认的缺陷和告警对应关系，文件可放在仓库之外。

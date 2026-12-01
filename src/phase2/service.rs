@@ -351,9 +351,15 @@ async fn execute(app: Arc<App>, id: i64, input: JobInput, _permit: OwnedSemaphor
 
 async fn review(app: &App, drawing: i64) -> Result<Value> {
     let started = std::time::Instant::now();
-    let case = store::load_case(&app.db, &app.customer, drawing, &app.scope)
-        .await?
-        .context("Source drawing no longer available")?;
+    let case = store::load_case(
+        &app.db,
+        &app.customer,
+        drawing,
+        &app.scope,
+        &app.policy_sha256,
+    )
+    .await?
+    .context("Source drawing no longer available")?;
     let catalog_lookup_ms = started.elapsed().as_secs_f64() * 1000.0;
     ensure!(
         !case.layouts.is_empty() && !case.slices.is_empty(),

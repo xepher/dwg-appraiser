@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS phase2_reviews (
     finished_at timestamptz,
     CHECK ((status IN ('complete','partial')) = (report IS NOT NULL))
 );
+ALTER TABLE IF EXISTS oem_baselines ADD COLUMN IF NOT EXISTS policy_sha256 text;
 CREATE INDEX IF NOT EXISTS phase2_reviews_customer ON phase2_reviews (customer, id DESC);
 COMMIT;
 ";
@@ -145,23 +146,28 @@ pub async fn load_case(
     customer: &str,
     drawing_id: i64,
     scope: &str,
+    policy_sha256: &str,
 ) -> Result<Option<Case>> {
     let row=db.query_opt("WITH q AS (
             SELECT d.id,d.drawing_no,d.revision,d.review_status,d.dwg_sha256,d.pipeline_version,d.metrics,d.assets,
-                u.id AS unit_id,u.step_sha256,u.unit_no,u.unit_kind,u.size_bucket,u.feature_version,u.features
+                u.id AS unit_id,u.customer,u.step_sha256,u.unit_no,u.unit_kind,u.size_bucket,u.feature_version,u.features
             FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$1 AND u.customer=$2
         ), versions AS (
             SELECT DISTINCT ON (u.unit_no) d.id AS drawing_id,d.drawing_no,d.revision,d.approval_ref,u.features <-> q.features AS distance
             FROM q JOIN cad_units u ON u.customer=$2 AND u.unit_kind=q.unit_kind AND u.feature_version=q.feature_version AND u.unit_no<>q.unit_no
             JOIN dwg_drawings d ON d.unit_id=u.id WHERE d.pipeline_version=q.pipeline_version AND d.review_status=$3
-                AND ($3 <> 'approved' OR length(btrim(d.approval_ref)) > 0)
+                AND ($3 <> 'approved' OR (length(btrim(d.approval_ref)) > 0
+                    AND (NOT starts_with(d.approval_ref,'machine-v1:')
+                         OR d.assets->'machine_reference' @> jsonb_build_object(
+                             'policy_sha256',$4::text,'drawing_id',d.id,'step_sha256',u.step_sha256,
+                             'dwg_sha256',d.dwg_sha256,'geometry_sha256',d.assets->'layouts'->0->'geometry'->>'sha256'))))
             ORDER BY u.unit_no,d.ingested_at DESC,d.id DESC
         ), nearest AS (SELECT * FROM versions ORDER BY distance,drawing_id LIMIT 3),
         reference AS (
             SELECT n.*, (SELECT mapping->'asset' FROM dwg_slices s WHERE s.drawing_id=n.drawing_id AND s.level='whole'
                          ORDER BY layout,filename LIMIT 1) AS image FROM nearest n
         )
-        SELECT to_jsonb(q) - 'features' - 'metrics' - 'assets' AS drawing, q.metrics,
+        SELECT to_jsonb(q) - 'features' - 'metrics' - 'assets' - 'customer' AS drawing, q.metrics,
             q.assets->'layouts' AS layouts, coalesce(q.assets->'unrendered_layouts','[]'::jsonb) AS omitted_layouts,
             coalesce((SELECT jsonb_agg(s.mapping ORDER BY s.layout, CASE s.level WHEN 'whole' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, s.filename)
                       FROM dwg_slices s WHERE s.drawing_id=q.id),'[]'::jsonb) AS slices,
@@ -169,8 +175,14 @@ pub async fn load_case(
             coalesce((SELECT jsonb_agg(jsonb_build_object('metric',b.metric,'sample_count',b.sample_count,'group_count',b.group_count,
                          'p10',b.p10,'p90',b.p90) ORDER BY b.metric) FROM oem_baselines b WHERE b.customer=$2 AND b.scope=$3
                          AND b.unit_kind=q.unit_kind AND b.size_bucket=q.size_bucket AND b.feature_version=q.feature_version
-                         AND b.pipeline_version=q.pipeline_version),'[]'::jsonb) AS baselines
-        FROM q",&[&drawing_id,&customer,&scope]).await?;
+                         AND b.pipeline_version=q.pipeline_version
+                         AND (b.policy_sha256=$4 OR (b.policy_sha256 IS NULL AND ($3 <> 'approved' OR NOT EXISTS (
+                            SELECT FROM dwg_drawings d2 JOIN cad_units u2 ON d2.unit_id=u2.id
+                            WHERE u2.customer=q.customer AND u2.unit_kind=q.unit_kind AND u2.size_bucket=q.size_bucket
+                                AND u2.feature_version=q.feature_version AND d2.pipeline_version=q.pipeline_version
+                                AND d2.review_status='approved' AND starts_with(d2.approval_ref,'machine-v1:')
+                         ))))),'[]'::jsonb) AS baselines
+        FROM q",&[&drawing_id,&customer,&scope,&policy_sha256]).await?;
     row.map(|row| {
         Ok(Case {
             drawing: deserialize(&row, "drawing")?,

@@ -5,11 +5,16 @@ from time import perf_counter
 from phase1.storage import FEATURE_VERSION, PIPELINE_VERSION
 
 
-def rebuild_baselines(conn, customer: str, scope: str):
+def rebuild_baselines(conn, customer: str, scope: str, *, policy_sha256: str | None = None):
     if scope not in ("approved", "pilot"):
         raise ValueError("Baseline scope must be approved or pilot")
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"baseline:{customer}:{scope}",))
+        if scope == "approved" and policy_sha256 is None:
+            previous = conn.execute("""SELECT max(policy_sha256) AS policy_sha256 FROM oem_baselines
+                WHERE customer=%s AND scope='approved' AND feature_version=%s AND pipeline_version=%s""",
+                                    (customer, FEATURE_VERSION, PIPELINE_VERSION)).fetchone()
+            policy_sha256 = previous["policy_sha256"] if previous else None
         conn.execute("""
             DELETE FROM oem_baselines WHERE customer = %s AND scope = %s
                 AND feature_version = %s AND pipeline_version = %s
@@ -21,6 +26,11 @@ def rebuild_baselines(conn, customer: str, scope: str):
                 FROM dwg_drawings d JOIN cad_units u ON u.id = d.unit_id
                 WHERE u.customer = %s AND d.review_status = %s
                     AND u.feature_version = %s AND d.pipeline_version = %s
+                    AND (d.review_status <> 'approved' OR (length(btrim(d.approval_ref)) > 0
+                        AND (NOT starts_with(d.approval_ref, 'machine-v1:')
+                            OR (%s::text IS NOT NULL AND d.assets->'machine_reference' @> jsonb_build_object(
+                                'policy_sha256',%s::text,'drawing_id',d.id,'step_sha256',u.step_sha256,
+                                'dwg_sha256',d.dwg_sha256,'geometry_sha256',d.assets->'layouts'->0->'geometry'->>'sha256')))))
                 ORDER BY u.unit_no, d.drawing_no, d.ingested_at DESC, d.id DESC
             ), coverage AS (
                 SELECT unit_kind, size_bucket, count(*) AS group_count
@@ -33,17 +43,18 @@ def rebuild_baselines(conn, customer: str, scope: str):
             )
             INSERT INTO oem_baselines (
                 customer, unit_kind, size_bucket, scope, feature_version, pipeline_version, metric,
-                sample_count, group_count, minimum, p10, p90, maximum
+                sample_count, group_count, minimum, p10, p90, maximum, policy_sha256
             )
             SELECT m.customer, m.unit_kind, m.size_bucket, %s, %s, %s, m.metric,
                 count(*), c.group_count, min(m.value),
                 percentile_cont(0.1) WITHIN GROUP (ORDER BY m.value),
-                percentile_cont(0.9) WITHIN GROUP (ORDER BY m.value), max(m.value)
+                percentile_cont(0.9) WITHIN GROUP (ORDER BY m.value), max(m.value), %s::text
             FROM measurements m JOIN coverage c USING (unit_kind, size_bucket)
             GROUP BY m.customer, m.unit_kind, m.size_bucket, m.metric, c.group_count
             RETURNING unit_kind, size_bucket, metric, sample_count, group_count, minimum, p10, p90, maximum,
                 sample_count < 3 AS needs_review
-            """, (customer, scope, FEATURE_VERSION, PIPELINE_VERSION, scope, FEATURE_VERSION, PIPELINE_VERSION)).fetchall()
+            """, (customer, scope, FEATURE_VERSION, PIPELINE_VERSION, policy_sha256, policy_sha256,
+                  scope, FEATURE_VERSION, PIPELINE_VERSION, policy_sha256)).fetchall()
 
 
 def retrieve(conn, customer: str, unit_id: int, scope: str):
