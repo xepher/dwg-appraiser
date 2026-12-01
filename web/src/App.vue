@@ -12,7 +12,7 @@ const labels: Record<string, string> = {
   within_reference: '区间内', outside_reference: '区间外', insufficient_samples: '样本不足',
   vision_not_configured: '视觉模型未配置', vision_slices_pending_review: '部分视觉切片待复核',
   reference_image_unavailable: '标杆图像读取失败', some_layouts_outside_vision_budget: '部分布局未进入视觉预算',
-  some_slices_outside_vision_budget: '部分代表切片超出视觉预算',
+  some_slices_outside_vision_budget: '部分代表切片超出视觉预算', vision_location_needs_review: '部分视觉候选需要人工定位',
   no_target_slices: '缺少可用视觉切片', check_unavailable: '规则证据不足', unrendered_layouts: '存在未渲染布局',
   font_substitution_possible: '部分字体可能已被替换', external_or_proxy_graphics: '存在外部参照或代理图元',
   unsupported_viewports: '部分视口无法渲染', ambiguous_sheet_viewport: '图纸空间视口不明确',
@@ -58,6 +58,8 @@ const overlay = computed(() => {
   return { left: `${x0 / current.width * 100}%`, top: `${y0 / current.height * 100}%`,
     width: `${(x1 - x0) / current.width * 100}%`, height: `${(y1 - y0) / current.height * 100}%` };
 });
+const unlocalized = computed(() => report.value?.vision.results.flatMap((result) =>
+  (result.unlocalized ?? []).map((item) => ({ ...item, sliceId: result.slice_id }))) ?? []);
 const imageWidth = computed(() => slice.value && (zoom.value
   ? `${slice.value.width}px` : `min(100%, ${Math.round(590 * slice.value.width / slice.value.height)}px)`));
 const running = computed(() => job.value?.status === 'running');
@@ -174,6 +176,12 @@ function showFinding(index: number) {
   zoom.value = false;
 }
 
+function previewUnlocalized(sliceId: number) {
+  currentSlice.value = sliceId;
+  activeFinding.value = undefined;
+  zoom.value = false;
+}
+
 function chooseSlice(event: Event) {
   if (event.target instanceof HTMLSelectElement) currentSlice.value = Number(event.target.value);
   activeFinding.value = undefined;
@@ -284,12 +292,16 @@ onBeforeUnmount(() => { selectionToken += 1; });
             <div v-if="tab === 'findings'" class="panel-content" role="tabpanel">
               <div class="inline-note">
                 视觉审查 · {{ label(report.vision.status) }}<template v-if="report.vision.planned"> ·
-                  {{ report.vision.results.filter((item) => item.status === 'complete').length }}/{{ report.vision.eligible ?? report.vision.planned }} 张代表切片
-                </template>
+                  已分析 {{ report.vision.results.filter((item) => item.status === 'complete').length }}/{{ report.vision.eligible ?? report.vision.planned }} 张代表切片
+                </template><template v-if="unlocalized.length"> · {{ unlocalized.length }} 项待定位</template>
               </div>
-              <p v-if="report.findings.length === 0" class="panel-empty">已完成的检查未发现缺陷。</p>
+              <p v-if="report.findings.length === 0 && unlocalized.length === 0" class="panel-empty">已完成的检查未发现缺陷。</p>
               <button v-for="(item, index) in report.findings" :key="index" class="finding" :aria-pressed="activeFinding === index" @click="showFinding(index)">
                 <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>{{ item.source === 'rule' ? '规则' : '视觉候选' }}</small></span>
+                <span>{{ item.reason }}</span><small>{{ item.suggestion }}</small>
+              </button>
+              <button v-for="(item, index) in unlocalized" :key="`unlocalized-${index}`" class="finding" @click="previewUnlocalized(item.sliceId)">
+                <span class="finding-category"><strong>{{ label(item.category) }}</strong><small>视觉待定位</small></span>
                 <span>{{ item.reason }}</span><small>{{ item.suggestion }}</small>
               </button>
             </div>

@@ -16,7 +16,30 @@ pub struct Candidate {
     pub suggestion: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+impl Candidate {
+    pub fn bounds(&self) -> Bounds {
+        Bounds(self.box_normalized)
+    }
+
+    pub fn has_normalized_box(&self) -> bool {
+        self.box_normalized.iter().all(|n| (0.0..=1.0).contains(n))
+            && self.bounds().valid()
+            && self.bounds().area() > 0.0
+    }
+
+    pub fn has_evidence(&self) -> bool {
+        [&self.reason, &self.suggestion].into_iter().all(|text| {
+            let text = text.trim();
+            !text.is_empty() && text.chars().count() <= 400
+        })
+    }
+
+    pub fn needs_localization(&self) -> bool {
+        !self.has_normalized_box() || self.bounds().area() > 0.5
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualCategory {
     LayoutBalance,
@@ -46,32 +69,21 @@ pub fn visual_findings(
     candidates
         .iter()
         .map(|item| {
-            ensure!(
-                item.box_normalized.iter().all(|n| (0.0..=1.0).contains(n)),
-                "Model box outside normalized coordinates"
-            );
+            ensure!(item.has_normalized_box(), "Invalid normalized model box");
+            ensure!(item.has_evidence(), "Model finding lacks bounded evidence");
             let [a, b, c, d] = item.box_normalized;
             let w = f64::from(slice.width);
             let h = f64::from(slice.height);
             let area = Bounds([a * w, b * h, c * w, d * h]);
             let location = locate_vision(slice_id, area, slices)
                 .ok_or_else(|| anyhow::anyhow!("Invalid model box"))?;
-            let reason = item.reason.trim();
-            let suggestion = item.suggestion.trim();
-            ensure!(
-                !reason.is_empty()
-                    && !suggestion.is_empty()
-                    && reason.chars().count() <= 400
-                    && suggestion.chars().count() <= 400,
-                "Model finding lacks bounded evidence"
-            );
             Ok(Finding {
                 category: item.category.label().to_string(),
                 source: "vision",
                 layout: slice.layout.clone(),
                 handles: vec![],
-                reason: reason.to_owned(),
-                suggestion: suggestion.to_owned(),
+                reason: item.reason.trim().to_owned(),
+                suggestion: item.suggestion.trim().to_owned(),
                 location: Some(location),
                 actual: json!({"candidate":true}),
             })

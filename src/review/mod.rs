@@ -5,7 +5,7 @@ use crate::geometry::{Affine, Bounds, Segment, inverse};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
-pub const ENGINE_VERSION: &str = "phase2-2";
+pub const ENGINE_VERSION: &str = "phase2-3";
 const MAX_LAYOUT_ENTITIES: usize = 200_000;
 const MAX_LAYOUT_SEGMENTS: usize = 6_000_000;
 const MAX_ENTITY_SEGMENTS: usize = 200_000;

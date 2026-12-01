@@ -51,7 +51,8 @@ export interface Report {
   checks: { rule: string; outcome: string; layout: string; actual: unknown; expected: unknown }[];
   vision: {
     status: string; model: string | null; eligible?: number; planned: number;
-    results: { status: string }[]; issues: string[];
+    results: { status: string; slice_id: number; unlocalized?: { category: string; reason: string; suggestion: string }[] }[];
+    issues: string[];
   };
   benchmark_scope: string;
   benchmark_coverage: string;
