@@ -4,7 +4,7 @@ use super::{
     vision::{self, Vision},
 };
 use crate::review::{
-    self, Asset, Geometry,
+    self, Asset,
     rules::{self, Policy},
     scoring,
 };
@@ -36,6 +36,7 @@ pub struct App {
     pub upload: Option<UploadSettings>,
     port: u16,
     jobs: Arc<Semaphore>,
+    geometry_slot: Arc<Semaphore>,
 }
 
 impl App {
@@ -82,6 +83,7 @@ impl App {
             upload: None,
             port: 0,
             jobs: Arc::new(Semaphore::new(2)),
+            geometry_slot: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -362,11 +364,9 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
     let mut coverage = Vec::new();
     let mut pending = Vec::new();
     for layout in case.layouts {
-        let bytes = app
-            .objects
-            .read(&layout.geometry, 128 * 1024 * 1024)
-            .await?;
-        let geometry: Geometry = serde_json::from_slice(&bytes)?;
+        // Hold the slot through rule inspection while the parsed geometry is live.
+        let geometry_slot = Arc::clone(&app.geometry_slot).acquire_owned().await?;
+        let geometry = app.objects.geometry(&layout.geometry).await?;
         ensure!(
             geometry.name == layout.layout,
             "Geometry layout differs from catalog"
@@ -380,7 +380,10 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
                 .map(|flag| json!({"reason":flag,"layout":layout.layout})),
         );
         let inspected = tokio::task::spawn_blocking(move || {
-            rules::inspect(&layout, &geometry, &rules, &slices)
+            let _slot = geometry_slot;
+            let result = rules::inspect(&layout, &geometry, &rules, &slices);
+            drop(geometry);
+            result
         })
         .await?;
         checks.extend(inspected.checks);

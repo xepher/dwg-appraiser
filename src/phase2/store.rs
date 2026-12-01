@@ -1,9 +1,18 @@
-use crate::review::{Asset, Layout, Slice};
+use crate::review::{Asset, Geometry, Layout, Slice};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{
+    io::{self, BufReader, Read},
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio_postgres::{Client, NoTls, Row};
+
+const MIB: u64 = 1024 * 1024;
+const GEOMETRY_LIMIT: u64 = 768 * MIB;
+const GEOMETRY_PARSE_BUDGET: Duration = Duration::from_secs(30);
 
 const SCHEMA: &str = "
 BEGIN;
@@ -258,7 +267,7 @@ impl Objects {
         Ok(Self { bucket, namespace })
     }
 
-    pub async fn read(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+    fn validate_asset(&self, asset: &Asset, limit: u64) -> Result<()> {
         ensure!(
             asset.bytes > 0 && asset.bytes <= limit,
             "Stored asset exceeds its size limit"
@@ -280,11 +289,14 @@ impl Objects {
                 .is_some_and(|ext| matches!(ext, "json" | "png")),
             "Asset outside authorized customer namespace"
         );
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            self.bucket.get_object(&asset.key),
-        )
-        .await??;
+        Ok(())
+    }
+
+    pub async fn read(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+        self.validate_asset(asset, limit)?;
+        let response =
+            tokio::time::timeout(Duration::from_secs(15), self.bucket.get_object(&asset.key))
+                .await??;
         let bytes = response.to_vec();
         ensure!(
             bytes.len() as u64 == asset.bytes
@@ -292,5 +304,117 @@ impl Objects {
             "Stored asset hash mismatch"
         );
         Ok(bytes)
+    }
+
+    pub async fn geometry(&self, asset: &Asset) -> Result<Geometry> {
+        self.validate_asset(asset, GEOMETRY_LIMIT)?;
+        ensure!(asset.key.ends_with(".json"), "Stored geometry must be JSON");
+        // Keep large manifests off the heap while verifying the complete object.
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let seconds = 60.max(asset.bytes.div_ceil(8 * MIB));
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            let mut stream = self.bucket.get_object_stream(&asset.key).await?;
+            ensure!(
+                stream.status_code == 200,
+                "Geometry object could not be read"
+            );
+            copy_verified(&mut stream, &mut file, asset).await
+        })
+        .await
+        .context("Geometry object download timed out")??;
+        file.rewind().await?;
+        let file = file.into_std().await;
+        let deadline = Instant::now() + GEOMETRY_PARSE_BUDGET;
+        tokio::task::spawn_blocking(move || {
+            let reader = GeometryReader {
+                input: file,
+                deadline,
+            };
+            serde_json::from_reader(BufReader::with_capacity(MIB as usize, reader))
+                .context("Reading stored geometry JSON")
+        })
+        .await?
+    }
+}
+
+struct GeometryReader<R> {
+    input: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for GeometryReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Geometry parse timed out",
+            ));
+        }
+        self.input.read(buffer)
+    }
+}
+
+async fn copy_verified(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    asset: &Asset,
+) -> Result<()> {
+    let mut buffer = vec![0; 256 * 1024];
+    let mut digest = Sha256::new();
+    let mut bytes = 0;
+    loop {
+        let size = input.read(&mut buffer).await?;
+        if size == 0 {
+            break;
+        }
+        bytes += size as u64;
+        ensure!(
+            bytes <= asset.bytes,
+            "Stored geometry exceeds declared length"
+        );
+        digest.update(&buffer[..size]);
+        output.write_all(&buffer[..size]).await?;
+    }
+    ensure!(
+        bytes == asset.bytes && format!("{:x}", digest.finalize()) == asset.sha256,
+        "Stored geometry length or checksum mismatch"
+    );
+    output.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_reader_stops_on_an_expired_budget() {
+        let reader = GeometryReader {
+            input: b"{}".as_slice(),
+            deadline: Instant::now(),
+        };
+        let error = serde_json::from_reader::<_, Value>(reader).unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn geometry_copy_checks_stream_size_and_integrity() {
+        let asset = Asset {
+            key: String::new(),
+            bytes: 3,
+            sha256: format!("{:x}", Sha256::digest(b"abc")),
+        };
+        let mut valid = Vec::new();
+        copy_verified(&mut &b"abc"[..], &mut valid, &asset)
+            .await
+            .unwrap();
+        assert_eq!(valid, b"abc");
+        for mut input in [b"ab".as_slice(), b"abd", b"abcd"] {
+            assert!(
+                copy_verified(&mut input, &mut Vec::new(), &asset)
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

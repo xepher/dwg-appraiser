@@ -2,10 +2,13 @@ pub mod rules;
 pub mod scoring;
 
 use crate::geometry::{Affine, Bounds, Segment, inverse};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 pub const ENGINE_VERSION: &str = "phase2-2";
+const MAX_LAYOUT_ENTITIES: usize = 200_000;
+const MAX_LAYOUT_SEGMENTS: usize = 6_000_000;
+const MAX_ENTITY_SEGMENTS: usize = 200_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Asset {
@@ -42,6 +45,7 @@ pub struct Entity {
     pub root_kind: Option<String>,
     pub viewport: Option<String>,
     pub bounds: Bounds,
+    #[serde(deserialize_with = "limited_segments")]
     pub segments: Vec<Segment>,
     pub text: Option<String>,
 }
@@ -71,9 +75,81 @@ pub struct BlockAttributes {
 #[derive(Deserialize)]
 pub struct Geometry {
     pub name: String,
+    #[serde(deserialize_with = "limited_entities")]
     pub entities: Vec<Entity>,
     pub attributes: Vec<BlockAttributes>,
     pub inventory: BTreeMap<String, usize>,
+}
+
+fn limited_segments<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Segment>, D::Error> {
+    limited_vec(input, MAX_ENTITY_SEGMENTS, |_| true)
+}
+
+fn limited_entities<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Entity>, D::Error> {
+    let mut segments = 0;
+    limited_vec(input, MAX_LAYOUT_ENTITIES, |entity: &Entity| {
+        segments += entity.segments.len();
+        segments <= MAX_LAYOUT_SEGMENTS
+    })
+}
+
+fn limited_vec<'de, D, T>(
+    input: D,
+    max_entries: usize,
+    allow: impl FnMut(&T) -> bool,
+) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct GeometrySequence<T, F> {
+        max_entries: usize,
+        allow: F,
+        entry: PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>, F: FnMut(&T) -> bool> de::Visitor<'de> for GeometrySequence<T, F> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a geometry sequence within the entity and segment limits")
+        }
+
+        fn visit_seq<S: de::SeqAccess<'de>>(mut self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut entries = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                if entries.len() == self.max_entries || !(self.allow)(&value) {
+                    return Err(de::Error::custom(
+                        "Stored geometry exceeds its entity or segment limit",
+                    ));
+                }
+                entries.push(value);
+            }
+            Ok(entries)
+        }
+    }
+
+    input.deserialize_seq(GeometrySequence {
+        max_entries,
+        allow,
+        entry: PhantomData,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn geometry_sequences_enforce_entry_and_aggregate_limits() {
+    let mut input = serde_json::Deserializer::from_str("[1,2,3]");
+    assert!(limited_vec(&mut input, 2, |_: &usize| true).is_err());
+    let mut input = serde_json::Deserializer::from_str("[1,2,3]");
+    let mut total = 0;
+    assert!(
+        limited_vec(&mut input, 4, |value: &usize| {
+            total += value;
+            total <= 5
+        })
+        .is_err()
+    );
 }
 
 #[derive(Deserialize)]
