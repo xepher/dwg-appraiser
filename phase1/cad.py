@@ -40,14 +40,17 @@ def convert_dwg(source: Path, destination: Path, converter: Path) -> dict:
     scratch = destination.parent / "converter"
     scratch.mkdir()
     copy = scratch / "input.dwg"
+    converted = scratch / "output.dxf"
     shutil.copyfile(source, copy)
+    # LibreDWG 0.15 cannot open Windows verbatim paths passed as file arguments.
     result = subprocess.run(
-        [str(converter), "-o", str(destination), str(copy)],
-        cwd=scratch, capture_output=True, timeout=180,
+        [str(converter), "-o", converted.name, copy.name],
+        cwd=scratch, capture_output=True, timeout=180, check=False,
     )
     (scratch / "conversion.log").write_bytes(result.stdout + b"\n" + result.stderr)
-    if result.returncode or not destination.is_file() or not destination.stat().st_size:
+    if result.returncode or not converted.is_file() or not converted.stat().st_size:
         raise ValueError(f"DWG conversion failed (exit {result.returncode}): {source.name}")
+    converted.replace(destination)
     release = subprocess.run([str(converter), "--version"], capture_output=True, timeout=10, check=True)
     return {"dwg_version": version.decode("ascii"), "warnings": result.stderr.lower().count(b"warning:"),
             "converter_version": release.stdout.decode(errors="replace").strip()}
@@ -109,6 +112,7 @@ class SheetRecorder(recorder.Recorder):
                 "kind": kind,
                 "handle": entity.dxf.handle,
                 "root_handle": properties.handle,
+                "root_kind": self.item_stack[0][0].dxftype(),
                 "layer": properties.layer,
                 "block_path": [
                     {"handle": parent.dxf.handle, "insert_matrix": list(parent.matrix44())}

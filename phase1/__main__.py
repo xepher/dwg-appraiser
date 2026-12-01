@@ -63,6 +63,8 @@ def arguments():
     ingest.add_argument("--core-dir", type=Path, default=Path("target/release"))
     ingest.add_argument("--work-dir", type=Path, required=True)
     ingest.add_argument("--report", type=Path, required=True)
+    ingest.add_argument("--keep-existing", action="store_true",
+                        help="Reuse matching catalog entries and retain their source and review metadata")
     for name in ("baseline", "retrieve"):
         command = commands.add_parser(name)
         command.add_argument("--customer", required=True)
@@ -113,7 +115,8 @@ def run(args, settings):
         done, failed = [], []
         for sample in samples:
             try:
-                done.append(ingest_sample(conn, objects, sample, converter, core_dir, args.work_dir.resolve()))
+                done.append(ingest_sample(conn, objects, sample, converter, core_dir, args.work_dir.resolve(),
+                                          keep_existing=args.keep_existing))
             except (BotoCoreError, ClientError, DatabaseError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 failed.append({"unit_no": sample["unit_no"], "error": str(exc)})
         report = {"processed": done, "failed": failed}

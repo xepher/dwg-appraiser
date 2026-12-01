@@ -76,7 +76,7 @@ def snapshot(original: Path, working: Path):
 
 
 def run_core(exe: Path, args: list[Path]):
-    result = subprocess.run([str(exe), *(str(path) for path in args)], capture_output=True, timeout=180)
+    result = subprocess.run([str(exe), *(str(path) for path in args)], capture_output=True, timeout=180, check=False)
     if result.returncode:
         raise ValueError(f"{exe.name} failed: {result.stderr.decode(errors='replace').strip()}")
     try:
@@ -104,7 +104,7 @@ def aggregate_metrics(sheets):
             "viewport_count": len(scales), "viewport_scale_median": statistics.median(scales) if scales else None}
 
 
-def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: Path):
+def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: Path, *, keep_existing=False):
     suffix = ".exe" if sys.platform == "win32" else ""
     with TemporaryDirectory(prefix="cad-", dir=work) as temporary:
         root = Path(temporary)
@@ -113,7 +113,7 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
         step_hash, dwg_hash = snapshot(sample["step"], step), snapshot(sample["dwg"], dwg)
         measurements_path = root / "measurements.json"
         result = subprocess.run([sys.executable, "-m", "phase1.step", str(step), str(measurements_path)],
-                                capture_output=True, timeout=180)
+                                capture_output=True, timeout=180, check=False)
         if result.returncode:
             raise ValueError(f"STEP extraction failed for {sample['step'].name}: {result.stderr.decode(errors='replace').strip()}")
         measurements = read_json(measurements_path)
@@ -156,7 +156,8 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
                   "pipeline_version": PIPELINE_VERSION, "conversion": conversion,
                   "license": sample.get("license"), "unrendered_layouts": unrendered}
         unit_id, drawing_id, review_status = store_sample(conn, sample, model, drawing, measurements, features,
-                                                          aggregate_metrics(reports), assets, slices)
+                                                          aggregate_metrics(reports), assets, slices,
+                                                          keep_existing=keep_existing)
         return {"unit_id": unit_id, "drawing_id": drawing_id, "unit_no": sample["unit_no"],
                 "customer": customer, "layouts": len(sheets), "slices": len(slices),
                 "review_status": review_status, "measurements": measurements,

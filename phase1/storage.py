@@ -83,34 +83,51 @@ class Objects:
         return {"key": key, "sha256": digest, "bytes": size}
 
 
-def store_sample(conn, sample, model, drawing, measurements, features, metrics, assets, slices):
+def store_sample(conn, sample, model, drawing, measurements, features, metrics, assets, slices, *, keep_existing=False):
     with conn.transaction():
+        unit_key = (sample["customer"], sample["unit_no"], sample["revision"], model["sha256"], features["version"])
         unit = conn.execute("""
             INSERT INTO cad_units
-                (customer, unit_no, unit_kind, revision, step_sha256, step_object_key, source_ref,
-                 measurements, feature_version, features, missing_features, size_bucket)
+                (customer, unit_no, revision, step_sha256, feature_version, unit_kind, step_object_key,
+                 source_ref, measurements, features, missing_features, size_bucket)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s)
             ON CONFLICT (customer, unit_no, revision, step_sha256, feature_version)
             DO UPDATE SET unit_kind = excluded.unit_kind, source_ref = excluded.source_ref,
                 measurements = excluded.measurements, features = excluded.features,
                 missing_features = excluded.missing_features, size_bucket = excluded.size_bucket
-            RETURNING id
-            """, (sample["customer"], sample["unit_no"], sample["unit_kind"], sample["revision"],
-                   model["sha256"], model["key"], sample["step_source"], Jsonb(measurements),
-                   features["version"], str(features["values"]), Jsonb(features["missing"]), features["size_bucket"])).fetchone()
+            WHERE NOT %s
+            RETURNING id, unit_kind
+            """, (*unit_key, sample["unit_kind"], model["key"], sample["step_source"], Jsonb(measurements),
+                   str(features["values"]), Jsonb(features["missing"]), features["size_bucket"], keep_existing)).fetchone()
+        if unit is None and keep_existing:
+            unit = conn.execute("""
+                SELECT id, unit_kind FROM cad_units
+                WHERE customer = %s AND unit_no = %s AND revision = %s AND step_sha256 = %s AND feature_version = %s
+                """, params=unit_key).fetchone()
         if unit is None:
             raise ValueError("Unit write returned no id")
+        if unit["unit_kind"] != sample["unit_kind"]:
+            raise ValueError("Uploaded unit type differs from the matching CAD model in the catalog")
+
+        drawing_key = (unit["id"], sample["drawing_no"], sample["drawing_revision"], drawing["sha256"], PIPELINE_VERSION)
         record = conn.execute("""
             INSERT INTO dwg_drawings
-                (unit_id, drawing_no, revision, dwg_sha256, source_ref, pipeline_version,
+                (unit_id, drawing_no, revision, dwg_sha256, pipeline_version, source_ref,
                  review_status, approval_ref, metrics, assets)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (unit_id, drawing_no, revision, dwg_sha256, pipeline_version)
             DO UPDATE SET source_ref = excluded.source_ref, metrics = excluded.metrics, assets = excluded.assets
+            WHERE NOT %s
             RETURNING id, review_status
-            """, (unit["id"], sample["drawing_no"], sample["drawing_revision"], drawing["sha256"],
-                   sample["dwg_source"], PIPELINE_VERSION, sample["review_status"], sample.get("approval_ref"),
-                   Jsonb(metrics), Jsonb(assets))).fetchone()
+            """, (*drawing_key, sample["dwg_source"], sample["review_status"], sample.get("approval_ref"),
+                   Jsonb(metrics), Jsonb(assets), keep_existing)).fetchone()
+        if record is None and keep_existing:
+            existing = conn.execute("""
+                SELECT id, review_status FROM dwg_drawings
+                WHERE unit_id = %s AND drawing_no = %s AND revision = %s AND dwg_sha256 = %s AND pipeline_version = %s
+                """, params=drawing_key).fetchone()
+            if existing is not None:
+                return unit["id"], existing["id"], existing["review_status"]
         if record is None:
             raise ValueError("Drawing write returned no id")
         status, approval_ref = sample["review_status"], sample.get("approval_ref")
