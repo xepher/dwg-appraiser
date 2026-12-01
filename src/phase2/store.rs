@@ -1,5 +1,6 @@
 use crate::review::{Asset, Geometry, Layout, Slice};
 use anyhow::{Context, Result, ensure};
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -269,7 +270,7 @@ impl Objects {
         Ok(Self { bucket, namespace })
     }
 
-    fn validate_asset(&self, asset: &Asset, limit: u64) -> Result<()> {
+    fn validate_asset(&self, asset: &Asset, limit: u64, extensions: &[&str]) -> Result<()> {
         ensure!(
             asset.bytes > 0 && asset.bytes <= limit,
             "Stored asset exceeds its size limit"
@@ -288,14 +289,14 @@ impl Objects {
             asset
                 .key
                 .strip_prefix(&prefix)
-                .is_some_and(|ext| matches!(ext, "json" | "png")),
-            "Asset outside authorized customer namespace"
+                .is_some_and(|ext| extensions.contains(&ext)),
+            "Asset outside authorized customer namespace or unexpected file type"
         );
         Ok(())
     }
 
     pub async fn read(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
-        self.validate_asset(asset, limit)?;
+        self.validate_asset(asset, limit, &["png"])?;
         let response =
             tokio::time::timeout(Duration::from_secs(15), self.bucket.get_object(&asset.key))
                 .await??;
@@ -309,8 +310,8 @@ impl Objects {
     }
 
     pub async fn geometry(&self, asset: &Asset) -> Result<Geometry> {
-        self.validate_asset(asset, GEOMETRY_LIMIT)?;
-        ensure!(asset.key.ends_with(".json"), "Stored geometry must be JSON");
+        self.validate_asset(asset, GEOMETRY_LIMIT, &["json", "json.gz"])?;
+        let compressed = asset.key.ends_with(".json.gz");
         // Keep large manifests off the heap while verifying the complete object.
         let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
         let seconds = 60.max(asset.bytes.div_ceil(8 * MIB));
@@ -328,20 +329,35 @@ impl Objects {
         let file = file.into_std().await;
         let deadline = Instant::now() + GEOMETRY_PARSE_BUDGET;
         tokio::task::spawn_blocking(move || {
-            let reader = GeometryReader {
-                input: file,
-                deadline,
-            };
-            serde_json::from_reader(BufReader::with_capacity(MIB as usize, reader))
-                .context("Reading stored geometry JSON")
+            if compressed {
+                let source = GeometryReader {
+                    input: file,
+                    deadline,
+                    remaining: GEOMETRY_LIMIT,
+                };
+                parse_geometry(MultiGzDecoder::new(source), deadline)
+            } else {
+                parse_geometry(file, deadline)
+            }
         })
         .await?
     }
 }
 
+fn parse_geometry(input: impl Read, deadline: Instant) -> Result<Geometry> {
+    let reader = GeometryReader {
+        input,
+        deadline,
+        remaining: GEOMETRY_LIMIT,
+    };
+    serde_json::from_reader(BufReader::with_capacity(MIB as usize, reader))
+        .context("Reading stored geometry JSON")
+}
+
 struct GeometryReader<R> {
     input: R,
     deadline: Instant,
+    remaining: u64,
 }
 
 impl<R: Read> Read for GeometryReader<R> {
@@ -352,7 +368,14 @@ impl<R: Read> Read for GeometryReader<R> {
                 "Geometry parse timed out",
             ));
         }
-        self.input.read(buffer)
+        let size = self.input.read(buffer)?;
+        self.remaining = self.remaining.checked_sub(size as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Geometry stream exceeds its size limit",
+            )
+        })?;
+        Ok(size)
     }
 }
 
@@ -394,9 +417,41 @@ mod tests {
         let reader = GeometryReader {
             input: b"{}".as_slice(),
             deadline: Instant::now(),
+            remaining: GEOMETRY_LIMIT,
         };
         let error = serde_json::from_reader::<_, Value>(reader).unwrap_err();
         assert_eq!(error.io_error_kind(), Some(io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn compressed_geometry_checks_decoded_size_and_corruption() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let raw = br#"{"name":"Sheet","attributes":[],"entities":[],"inventory":{}}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(raw).unwrap();
+        let mut bytes = encoder.finish().unwrap();
+        let deadline = Instant::now() + GEOMETRY_PARSE_BUDGET;
+        let geometry = parse_geometry(MultiGzDecoder::new(bytes.as_slice()), deadline).unwrap();
+        assert_eq!(geometry.name, "Sheet");
+        let reader = GeometryReader {
+            input: MultiGzDecoder::new(bytes.as_slice()),
+            deadline,
+            remaining: raw.len() as u64 - 1,
+        };
+        let error = serde_json::from_reader::<_, Value>(reader).unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::InvalidData));
+        let crc = bytes.len() - 8;
+        bytes[crc] ^= 1;
+        assert!(parse_geometry(MultiGzDecoder::new(bytes.as_slice()), deadline).is_err());
+        bytes[crc] ^= 1;
+        bytes.pop();
+        assert!(parse_geometry(MultiGzDecoder::new(bytes.as_slice()), deadline).is_err());
+        assert_eq!(
+            parse_geometry(raw.as_slice(), deadline).unwrap().name,
+            "Sheet"
+        );
     }
 
     #[tokio::test]

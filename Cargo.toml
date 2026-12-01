@@ -9,6 +9,7 @@ publish = false
 anyhow = "1.0"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
+flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 process-wrap = { version = "11.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
