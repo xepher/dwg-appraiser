@@ -70,10 +70,11 @@ class Objects:
         except ClientError as exc:
             if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                 raise
+            mime = "application/gzip" if extension == ".json.gz" else mimetypes.guess_type(path.name)[0]
             with path.open("rb") as stream:
                 self.client.put_object(
                     Bucket=self.bucket, Key=key, Body=stream, ContentLength=size,
-                    ContentType=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                    ContentType=mime or "application/octet-stream",
                     Metadata={"sha256": digest},
                 )
         else:

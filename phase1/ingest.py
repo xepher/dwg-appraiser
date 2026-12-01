@@ -1,16 +1,22 @@
 """Run the Phase 1 extraction and ingest pipeline on a manifest of paired files."""
 
+import gzip
 import hashlib
 import json
 import shutil
 import statistics
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import orjson
+
 from phase1.cad import convert_dwg, export_sheets
 from phase1.storage import FEATURE_VERSION, PIPELINE_VERSION, store_sample
+
+GEOMETRY_COMPRESSION_THRESHOLD = 16 * 1024**2
 
 
 def write_json(path: Path, data):
@@ -20,14 +26,32 @@ def write_json(path: Path, data):
 def write_geometry(path: Path, sheet: dict):
     encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
     metadata = {key: value for key, value in sheet.items() if key != "entities"}
-    with path.open("w", encoding="utf-8", newline="\n") as stream:
-        # Serialize one entity at a time so no complete JSON string is built in memory.
-        stream.write(encode(metadata)[:-1] + ',"entities":[' if metadata else '{"entities":[')
+    with path.open("wb") as stream:
+        stream.write((encode(metadata)[:-1] + ',"entities":[' if metadata else '{"entities":[').encode("utf-8"))
         for index, entity in enumerate(sheet["entities"]):
             if index:
-                stream.write(",")
-            stream.write(encode(entity))
-        stream.write("]}\n")
+                stream.write(b",")
+            fields = {key: value for key, value in entity.items() if key != "segments"}
+            strokes = orjson.dumps(entity["segments"], option=orjson.OPT_SERIALIZE_NUMPY)
+            if b"null" in strokes:
+                # The segment schema is numeric and orjson writes non-finite numbers as null.
+                raise ValueError("Geometry contains non-finite segment coordinates")
+            stream.write(encode(fields)[:-1].encode("utf-8"))
+            stream.write(b',"segments":' if fields else b'"segments":')
+            stream.write(strokes)
+            stream.write(b"}")
+        stream.write(b"]}\n")
+
+
+def compress_geometry(path: Path) -> Path:
+    archive = path.with_suffix(".json.gz")
+    with (
+        path.open("rb") as source,
+        archive.open("wb") as output,
+        gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=1, mtime=0) as compressed,
+    ):
+        shutil.copyfileobj(source, compressed, length=1024**2)
+    return archive
 
 
 def read_json(path: Path):
@@ -98,6 +122,19 @@ def run_core(exe: Path, args: list[Path]):
         raise ValueError(f"{exe.name} returned invalid JSON") from exc
 
 
+def extract_features(step: Path, root: Path, feature_core: Path, source_name: str):
+    measurements_path = root / "measurements.json"
+    result = subprocess.run([sys.executable, "-m", "phase1.step", str(step), str(measurements_path)],
+                            capture_output=True, timeout=180, check=False)
+    if result.returncode:
+        raise ValueError(f"STEP extraction failed for {source_name}: {result.stderr.decode(errors='replace').strip()}")
+    measurements = read_json(measurements_path)
+    features = run_core(feature_core, [measurements_path])
+    if features["version"] != FEATURE_VERSION:
+        raise ValueError("Rust feature version differs from the database contract")
+    return measurements, features
+
+
 def aggregate_metrics(sheets):
     layouts = [sheet["metrics"] for sheet in sheets]
     counts = {}
@@ -119,22 +156,17 @@ def aggregate_metrics(sheets):
 
 def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: Path, *, keep_existing=False):
     suffix = ".exe" if sys.platform == "win32" else ""
-    with TemporaryDirectory(prefix="cad-", dir=work) as temporary:
+    with TemporaryDirectory(prefix="cad-", dir=work) as temporary, ThreadPoolExecutor(max_workers=1) as worker:
         root = Path(temporary)
         step = root / "source.step"
         dwg = root / "source.dwg"
         step_hash, dwg_hash = snapshot(sample["step"], step), snapshot(sample["dwg"], dwg)
-        measurements_path = root / "measurements.json"
-        result = subprocess.run([sys.executable, "-m", "phase1.step", str(step), str(measurements_path)],
-                                capture_output=True, timeout=180, check=False)
-        if result.returncode:
-            raise ValueError(f"STEP extraction failed for {sample['step'].name}: {result.stderr.decode(errors='replace').strip()}")
-        measurements = read_json(measurements_path)
-        features = run_core(core_dir / f"phase1-features{suffix}", [measurements_path])
-        if features["version"] != FEATURE_VERSION:
-            raise ValueError("Rust feature version differs from the database contract")
+        # STEP measurements and drawing extraction share only the immutable input snapshots.
+        features_job = worker.submit(extract_features, step, root, core_dir / f"phase1-features{suffix}", sample["step"].name)
         dxf = root / "converted.dxf"
         conversion = convert_dwg(dwg, dxf, converter)
+        if features_job.done():
+            features_job.result()
         sheets, unrendered = export_sheets(dxf, root)
         reports, slices = [], []
         image_paths = {}
@@ -142,10 +174,13 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
             geometry = root / f"{sheet['slug']}.json"
             write_geometry(geometry, sheet)
             del sheet["entities"]
+            archive = (worker.submit(compress_geometry, geometry)
+                       if geometry.stat().st_size >= GEOMETRY_COMPRESSION_THRESHOLD else None)
             report = run_core(core_dir / f"phase1-layout{suffix}", [geometry, root])
             reports.append(report)
-            image_paths[sheet["slug"]] = (root / sheet["png"], geometry)
+            image_paths[sheet["slug"]] = (root / sheet["png"], archive.result() if archive else geometry)
             slices.extend(dict(mapping, layout=sheet["name"]) for mapping in report["slices"])
+        measurements, features = features_job.result()
         if file_hash(sample["step"]) != step_hash or file_hash(sample["dwg"]) != dwg_hash:
             raise ValueError("Source file changed during extraction")
         customer = sample["customer"]
@@ -157,7 +192,8 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
         for sheet, report in zip(sheets, reports, strict=True):
             png, geometry = image_paths[sheet["slug"]]
             report["png"] = objects.put(customer, png)
-            report["geometry"] = objects.put(customer, geometry)
+            report["geometry"] = (objects.put(customer, geometry, suffix=".json.gz")
+                                  if geometry.suffix == ".gz" else objects.put(customer, geometry))
             report["units"] = sheet["units"]
             report["unsupported_viewports"] = sheet["unsupported_viewports"]
             report["ambiguous_sheet_viewports"] = sheet["ambiguous_sheet_viewports"]

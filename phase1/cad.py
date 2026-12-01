@@ -9,9 +9,9 @@ from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 
+import numpy as np
 from ezdxf.addons.drawing import config, recorder
 from ezdxf.addons.drawing.frontend import Frontend
-from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
 from ezdxf.addons.drawing.properties import RenderContext
 from ezdxf.entities.insert import Insert
 from ezdxf.entities.lwpolyline import LWPolyline
@@ -22,15 +22,13 @@ from ezdxf.entities.viewport import Viewport
 from ezdxf.filemanagement import readfile
 from ezdxf.fonts import fonts
 from ezdxf.lldxf.const import VSF_PERSPECTIVE_MODE
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
+from ezdxf.math import BoundingBox2d
 
 from phase1.legacy_dxf import strip_null_root_entries
+from phase1.raster import render_png
 
 TEXT_TYPES = {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}
 FLATTENING_DISTANCE = 0.01
-TARGET_DPI = 300
-MAX_PIXELS = 24_000_000
 EXTERNAL_TYPES = {"IMAGE", "OLE2FRAME", "ACAD_PROXY_ENTITY", "PDFUNDERLAY", "DGNUNDERLAY", "DWFUNDERLAY"}
 
 
@@ -70,8 +68,7 @@ def bounds_list(box):
 
 def segments(record):
     if isinstance(record, recorder.SolidLinesRecord):
-        vertices = iter(record.lines.vertices())
-        return [[xy(a), xy(b)] for a, b in zip(vertices, vertices, strict=True)]
+        return record.lines.np_vertices().reshape(-1, 2, 2)
     if isinstance(record, recorder.PathRecord):
         return [
             [xy(a), xy(b)]
@@ -91,19 +88,28 @@ class SheetRecorder(recorder.Recorder):
         self.viewport = None
         self.item_stack = []
         self.entities = []
+        self.bounds = BoundingBox2d()
 
     def enter_entity(self, entity, properties):
         self.item_stack.append((entity, None))
 
     def exit_entity(self, entity):
-        self.item_stack.pop()
+        _, item = self.item_stack.pop()
+        if item is None:
+            return
+        pieces = item["segments"]
+        if len(pieces) == 1:
+            item["segments"] = pieces[0]
+        elif pieces:
+            item["segments"] = np.concatenate(pieces)
 
     def store(self, record, properties):
         super().store(record, properties)
-        if not self.item_stack:
-            return
         bbox = record.bbox()
         if not bbox.has_data:
+            return
+        self.bounds.extend((bbox.extmin, bbox.extmax))
+        if not self.item_stack:
             return
         bounds = bounds_list(bbox)
         if not all(math.isfinite(value) for value in bounds):
@@ -141,7 +147,9 @@ class SheetRecorder(recorder.Recorder):
             old = item["bounds"]
             item["bounds"] = [min(old[0], bounds[0]), min(old[1], bounds[1]), max(old[2], bounds[2]), max(old[3], bounds[3])]
         if item["kind"] not in TEXT_TYPES:
-            item["segments"].extend(segments(record))
+            lines = segments(record)
+            if len(lines):
+                item["segments"].append(lines)
 
 
 class SheetFrontend(Frontend):
@@ -194,27 +202,6 @@ def paper_dimensions(sheet):
     if settings.plot_rotation in (1, 3):
         dims.reverse()
     return dims
-
-
-def render_png(player, bounds, paper, path):
-    x0, y0, x1, y1 = bounds
-    side = max(x1 - x0, y1 - y0)
-    pad = side * 0.015
-    bounds = [x0 - pad, y0 - pad, x1 + pad, y1 + pad]
-    ww, hh = bounds[2] - bounds[0], bounds[3] - bounds[1]
-    target_side = (max(paper) if paper else 420.0) * TARGET_DPI / 25.4
-    scale = min(target_side / max(ww, hh), math.sqrt(MAX_PIXELS / (ww * hh)))
-    width, height = max(1, round(ww * scale)), max(1, round(hh * scale))
-    figure = Figure(figsize=((width + 0.01) / TARGET_DPI, (height + 0.01) / TARGET_DPI), dpi=TARGET_DPI)
-    canvas = FigureCanvasAgg(figure)
-    axes = figure.add_axes((0, 0, 1, 1))
-    player.replay(MatplotlibBackend(axes, adjust_figure=False))
-    axes.set(xlim=(bounds[0], bounds[2]), ylim=(bounds[1], bounds[3]), aspect="auto")
-    axes.set_axis_off()
-    axes.set_position((0, 0, 1, 1))
-    canvas.print_png(path)
-    width, height = canvas.get_width_height()
-    return {"bounds": bounds, "width": width, "height": height, "target_dpi": TARGET_DPI}
 
 
 def active_model_viewports(sheet):
@@ -292,7 +279,7 @@ def export_sheets(dxf: Path, output: Path):
         frontend = SheetFrontend(document, backend)
         omitted_viewports, has_model_views = render_layout(frontend, sheet)
         player = backend.player()
-        bbox = player.bbox()
+        bbox = backend.bounds
         if not bbox.has_data or max(bbox.size) <= 0:
             if has_model_views or ambiguous:
                 unrendered.append({"layout": sheet.name, "omitted_viewports": omitted_viewports,

@@ -360,43 +360,52 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
         "Drawing has no rendered layout or slices"
     );
     let slices = Arc::new(case.slices);
-    let mut checks = Vec::new();
-    let mut findings = Vec::new();
-    let mut coverage = Vec::new();
-    let mut pending = Vec::new();
-    for layout in case.layouts {
-        // Hold the slot through rule inspection while the parsed geometry is live.
-        let geometry_slot = Arc::clone(&app.geometry_slot).acquire_owned().await?;
-        let geometry = app.objects.geometry(&layout.geometry).await?;
-        ensure!(
-            geometry.name == layout.layout,
-            "Geometry layout differs from catalog"
-        );
-        let (rules, slices) = (app.policy.clone(), Arc::clone(&slices));
-        coverage.push(json!({"layout":layout.layout,"flags":layout.flags,"geometry_sha256":layout.geometry.sha256}));
-        pending.extend(
-            layout
-                .flags
-                .iter()
-                .map(|flag| json!({"reason":flag,"layout":layout.layout})),
-        );
-        let inspected = tokio::task::spawn_blocking(move || {
-            let _slot = geometry_slot;
-            let result = rules::inspect(&layout, &geometry, &rules, &slices);
-            drop(geometry);
-            result
-        })
-        .await?;
-        checks.extend(inspected.checks);
-        findings.extend(inspected.findings);
-    }
-    let (vision, visual) = vision::analyze(
-        app.vision.as_ref(),
-        Arc::clone(&app.objects),
-        Arc::clone(&slices),
-        &case.benchmarks,
-    )
-    .await;
+    let inspect_rules = async {
+        let mut checks = Vec::new();
+        let mut findings = Vec::new();
+        let mut coverage = Vec::new();
+        let mut pending = Vec::new();
+        for layout in case.layouts {
+            // Hold the slot through rule inspection while the parsed geometry is live.
+            let geometry_slot = Arc::clone(&app.geometry_slot).acquire_owned().await?;
+            let geometry = app.objects.geometry(&layout.geometry).await?;
+            ensure!(
+                geometry.name == layout.layout,
+                "Geometry layout differs from catalog"
+            );
+            let (rules, slices) = (app.policy.clone(), Arc::clone(&slices));
+            coverage.push(json!({"layout":layout.layout,"flags":layout.flags,"geometry_sha256":layout.geometry.sha256}));
+            pending.extend(
+                layout
+                    .flags
+                    .iter()
+                    .map(|flag| json!({"reason":flag,"layout":layout.layout})),
+            );
+            let inspected = tokio::task::spawn_blocking(move || {
+                let _slot = geometry_slot;
+                let result = rules::inspect(&layout, &geometry, &rules, &slices);
+                drop(geometry);
+                result
+            })
+            .await?;
+            checks.extend(inspected.checks);
+            findings.extend(inspected.findings);
+        }
+        Ok::<_, anyhow::Error>((checks, findings, coverage, pending))
+    };
+    let inspect_vision = async {
+        Ok::<_, anyhow::Error>(
+            vision::analyze(
+                app.vision.as_ref(),
+                Arc::clone(&app.objects),
+                Arc::clone(&slices),
+                &case.benchmarks,
+            )
+            .await,
+        )
+    };
+    let ((checks, mut findings, coverage, mut pending), (vision, visual)) =
+        tokio::try_join!(inspect_rules, inspect_vision)?;
     let score = scoring::score(
         &checks,
         vision.status == "complete",

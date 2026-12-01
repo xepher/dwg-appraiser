@@ -7,6 +7,8 @@ dependencies = [
     "cadquery-ocp-novtk==8.0.1.1.0",
     "ezdxf==1.4.5",
     "matplotlib==3.11.2",
+    "numpy==2.5.5",
+    "orjson==3.11.5",
     "psycopg[binary]==3.3.9",
 ]
 

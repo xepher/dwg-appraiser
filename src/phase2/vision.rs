@@ -140,13 +140,16 @@ impl Vision {
 
     async fn infer(
         &self,
-        target: &str,
+        objects: &Objects,
+        target: &Slice,
         reference: Option<&str>,
         focus: &[&Candidate],
     ) -> Result<Vec<Candidate>> {
+        let _permit = self.slots.acquire().await?;
+        let target = data_url(objects.read(&target.asset, IMAGE_LIMIT).await?);
         let text = |text: &str| json!({"type":"text","text":text});
         let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
-        let mut content = vec![text("TARGET"), image(target)];
+        let mut content = vec![text("TARGET"), image(&target)];
         let instruction = if focus.is_empty() {
             if let Some(reference) = reference {
                 content.extend([text("REFERENCE"), image(reference)]);
@@ -217,9 +220,9 @@ impl Vision {
         reference: Option<&str>,
         deadline: Instant,
     ) -> Result<(Vec<Candidate>, usize)> {
-        let _permit = self.slots.acquire().await?;
-        let image = data_url(objects.read(&slices[slice_id].asset, IMAGE_LIMIT).await?);
-        let mut initial = self.infer(&image, reference, &[]).await?;
+        // Return the permit after each request so initial slices can precede refinement.
+        let slice = &slices[slice_id];
+        let mut initial = self.infer(objects, slice, reference, &[]).await?;
         let focus: Vec<_> = initial
             .iter()
             .filter(|item| {
@@ -232,7 +235,8 @@ impl Vision {
         if focus.is_empty() || until <= Instant::now() {
             return Ok((initial, 0));
         }
-        let Ok(Ok(mut refined)) = timeout_at(until, self.infer(&image, None, &focus)).await else {
+        let Ok(Ok(mut refined)) = timeout_at(until, self.infer(objects, slice, None, &focus)).await
+        else {
             return Ok((initial, 0));
         };
         refined

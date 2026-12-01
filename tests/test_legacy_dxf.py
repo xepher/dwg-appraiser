@@ -59,3 +59,10 @@ class LegacyDictionaryTests(unittest.TestCase):
             write_geometry(path, sheet)
             self.assertEqual(read_json(path), sheet)
             self.assertIn(b'"entities":[{', path.read_bytes())
+
+    def test_compact_sheet_rejects_nonfinite_coordinates(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "sheet.json"
+            sheet = {"entities": [{"segments": [[[0, 1], [2, float("nan")]]]}]}
+            with self.assertRaisesRegex(ValueError, "non-finite segment"):
+                write_geometry(path, sheet)
