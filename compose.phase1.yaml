@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: docker.io/pgvector/pgvector:0.8.2-pg17
+    environment:
+      POSTGRES_DB: dwg_appraiser
+      POSTGRES_USER: appraiser
+      POSTGRES_PASSWORD: ${PHASE1_DB_PASSWORD:?set PHASE1_DB_PASSWORD}
+    ports:
+      - "127.0.0.1:${PHASE1_PG_PORT:-54327}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, appraiser, -d, dwg_appraiser]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  objects:
+    image: docker.io/rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: appraiser
+      RUSTFS_SECRET_KEY: ${PHASE1_S3_SECRET:?set PHASE1_S3_SECRET}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports:
+      - "127.0.0.1:${PHASE1_S3_PORT:-19000}:9000"
+    volumes:
+      - rustfs:/data
+
+volumes:
+  postgres:
+  rustfs:
