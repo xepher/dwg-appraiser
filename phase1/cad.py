@@ -25,6 +25,8 @@ from ezdxf.lldxf.const import VSF_PERSPECTIVE_MODE
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
+from phase1.legacy_dxf import strip_null_root_entries
+
 TEXT_TYPES = {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}
 FLATTENING_DISTANCE = 0.01
 TARGET_DPI = 300
@@ -51,9 +53,11 @@ def convert_dwg(source: Path, destination: Path, converter: Path) -> dict:
     if result.returncode or not converted.is_file() or not converted.stat().st_size:
         raise ValueError(f"DWG conversion failed (exit {result.returncode}): {source.name}")
     converted.replace(destination)
+    repairs = strip_null_root_entries(destination) if version == b"AC1015" else 0
     release = subprocess.run([str(converter), "--version"], capture_output=True, timeout=10, check=True)
     return {"dwg_version": version.decode("ascii"), "warnings": result.stderr.lower().count(b"warning:"),
-            "converter_version": release.stdout.decode(errors="replace").strip()}
+            "converter_version": release.stdout.decode(errors="replace").strip(),
+            "removed_root_placeholders": repairs}
 
 
 def xy(point):

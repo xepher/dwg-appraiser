@@ -91,7 +91,7 @@ $env:PHASE2_DWG_CONVERTER = $converter
 
 工作台默认监听 `http://127.0.0.1:8092`，可通过 `PHASE2_PORT` 修改端口。每个进程使用一个客户范围。正式过审标杆使用 `approved` 范围，公开验证显式使用 `pilot`。服务在原 PostgreSQL 中创建 `phase2_reviews`，RustFS 继续提供相同内容寻址的图像。已有图纸可直接审查。
 
-配置 `PHASE2_DWG_CONVERTER` 后启用文件上传，每个文件上限 32 MiB。相同图号、版本和文件内容的上传会复用目录记录，保留其来源与审核状态。工作目录默认为 `.phase2`，可用 `PHASE2_WORK_DIR` 指定。本机导入的总时限由 `PHASE2_INGEST_SECONDS` 控制，默认 900 秒。超时任务保留在历史中，可重新提交。使用 Cargo 自定义目标时，用 `PHASE2_CORE_DIR` 指定含 Phase 1 Rust 程序的构建目录。
+配置 `PHASE2_DWG_CONVERTER` 后启用文件上传，每个文件上限 32 MiB。转换会在 `AC1015` 的 DXF 副本中清理根字典的空名零引用。相同图号、版本和文件内容的上传会复用目录记录，保留其来源与审核状态。工作目录默认为 `.phase2`，可用 `PHASE2_WORK_DIR` 指定。本机导入的总时限由 `PHASE2_INGEST_SECONDS` 控制，默认 900 秒。超时任务保留在历史中，可重新提交。使用 Cargo 自定义目标时，用 `PHASE2_CORE_DIR` 指定含 Phase 1 Rust 程序的构建目录。
 
 默认规则在 `phase2/pilot-rules.json`。可用 `PHASE2_RULES` 指定有明确版本的客户规则，填写允许的图幅、出图比例、必填图层和标题栏属性，以及图元缺陷阈值。`title_block_names` 可列出一个或多个标题栏块，必填属性在指定块内汇总。省略块名时，规则按单个匹配度最高的属性块校验。默认试跑规则的必填图层和标题栏属性为空，报告将其标记为未配置。旧版图元清单缺少引线来源类型时，相关检查显示证据不足。可从 Phase 1 重新导入图纸获得新增元数据。
 

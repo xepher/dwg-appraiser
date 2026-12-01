@@ -17,6 +17,19 @@ def write_json(path: Path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
 
 
+def write_geometry(path: Path, sheet: dict):
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
+    metadata = {key: value for key, value in sheet.items() if key != "entities"}
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        # Serialize one entity at a time so no complete JSON string is built in memory.
+        stream.write(encode(metadata)[:-1] + ',"entities":[' if metadata else '{"entities":[')
+        for index, entity in enumerate(sheet["entities"]):
+            if index:
+                stream.write(",")
+            stream.write(encode(entity))
+        stream.write("]}\n")
+
+
 def read_json(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -127,7 +140,8 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
         image_paths = {}
         for sheet in sheets:
             geometry = root / f"{sheet['slug']}.json"
-            write_json(geometry, sheet)
+            write_geometry(geometry, sheet)
+            del sheet["entities"]
             report = run_core(core_dir / f"phase1-layout{suffix}", [geometry, root])
             reports.append(report)
             image_paths[sheet["slug"]] = (root / sheet["png"], geometry)
