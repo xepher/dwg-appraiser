@@ -56,7 +56,7 @@ export interface Report {
   };
   benchmark_scope: string;
   benchmark_coverage: string;
-  benchmarks: { drawing_id: number; drawing_no: string; revision: string; distance: number }[];
+  benchmarks: { drawing_id: number; drawing_no: string; revision: string; distance: number; approval_ref?: string | null }[];
   baselines: { reference: { metric: string; sample_count: number; p10: number; p90: number }; evaluation: string; actual: number | null }[];
   pending_review: { reason: string; layout?: string; rule?: string }[];
   elapsed_ms: number;

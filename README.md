@@ -118,6 +118,19 @@ $env:PHASE2_VISION_SECONDS = '45'
 - `GET /api/reviews/{id}` 返回任务状态和 JSON 报告。工作台会自动刷新当前任务，可用 `/?review=<id>` 直接打开历史报告。
 - `GET /api/reviews/{id}/slices/{index}` 加载报告引用的图像。点击缺陷可高亮切片并查看布局坐标、可用的模型空间坐标和实体句柄。
 
+### 正式验收
+
+用 `approved` 标杆范围审查固定评测集。把 `GET /api/reviews/{id}` 的完整 JSON 保存到独立的评测目录，供工具利用任务开始和结束时间。制图员根据图纸填写人工确认的缺陷和告警对应关系，文件可放在仓库之外。
+
+```powershell
+uv run --locked python -m phase2.acceptance prepare <报告目录> <标注文件.json> --location-iou 0.5
+uv run --locked python -m phase2.acceptance evaluate <标注文件.json>
+```
+
+`--location-iou` 使用本次约定的区域重合阈值。每个样本填写 `annotation_ref` 和 `defects`，缺陷项含 `category`、`layout` 及可选的 `layout_bounds`。制图员在 `matches` 填写确认的一一对应关系，例如 `{"defect": 0, "finding": 0}`。索引从 0 开始，告警按报告 `findings`、各切片 `unlocalized` 的顺序连续编号。定位命中率以已匹配且提供定位标注的缺陷为分母。正面积框核验 IoU，规则输出点或线时核验是否落在标注区域内。确认命中的待定位告警计入召回，但其定位计为未命中。
+
+在 `baseline_review` 填写制图员核验记录的 `approval_ref`、抽查条目数 `checked` 和相符条目数 `agreed`。`workload_ref` 引用记录了硬件、并发、图纸规模、缓存条件和采样的验收记录，`latency_complexities` 列出本次纳入复杂图纸时延统计的 `complexity` 值。工具核对报告 SHA-256、带凭证的 Top-3 过审标杆、视觉覆盖、质量指标和时延。结果 `pass`、`fail`、`blocked` 的退出码分别为 0、1、2。命令用法错误的退出码为 64。缺失或无效的验收证据会在 JSON 中列出。
+
 ## 验证
 
 ```powershell

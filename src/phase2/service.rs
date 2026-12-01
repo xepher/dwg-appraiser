@@ -354,6 +354,7 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
     let case = store::load_case(&app.db, &app.customer, drawing, &app.scope)
         .await?
         .context("Source drawing no longer available")?;
+    let catalog_lookup_ms = started.elapsed().as_secs_f64() * 1000.0;
     ensure!(
         !case.layouts.is_empty() && !case.slices.is_empty(),
         "Drawing has no rendered layout or slices"
@@ -438,6 +439,6 @@ async fn review(app: &App, drawing: i64) -> Result<Value> {
         "score":score,"checks":checks,"findings":findings,"vision":vision,"slices":&*slices,
         "benchmark_scope":app.scope,"benchmark_coverage":benchmark_coverage,"benchmarks":case.benchmarks,"baselines":baselines,
         "coverage":coverage,"unrendered_layouts":case.omitted_layouts,"pending_review":pending,
-        "elapsed_ms":started.elapsed().as_millis() as u64
+        "catalog_lookup_ms":catalog_lookup_ms,"elapsed_ms":started.elapsed().as_millis() as u64
     }))
 }

@@ -319,7 +319,7 @@ onBeforeUnmount(() => { selectionToken += 1; });
             </div>
             <div v-else class="panel-content" role="tabpanel">
               <div class="inline-note">{{ label(report.benchmark_scope) }} · {{ report.benchmarks.length }}/3 · {{ label(report.benchmark_coverage) }}</div>
-              <div v-for="item in report.benchmarks" :key="item.drawing_id" class="check"><div class="row-text"><strong>{{ item.drawing_no }}</strong><small>版本 {{ item.revision }}</small></div><code>{{ item.distance.toFixed(3) }}</code></div>
+              <div v-for="item in report.benchmarks" :key="item.drawing_id" class="check"><div class="row-text"><strong>{{ item.drawing_no }}</strong><small>版本 {{ item.revision }}</small><small v-if="item.approval_ref">{{ item.approval_ref }}</small></div><code>{{ item.distance.toFixed(3) }}</code></div>
               <div v-if="report.baselines.length" class="baseline-heading">P10–P90 参考区间</div>
               <div v-for="item in report.baselines" :key="item.reference.metric" class="check">
                 <div><strong>{{ label(item.reference.metric) }}</strong><small>{{ item.reference.sample_count }} 条 · {{ label(item.evaluation) }}</small></div>

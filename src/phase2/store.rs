@@ -53,6 +53,7 @@ pub struct Benchmark {
     pub drawing_id: i64,
     pub drawing_no: String,
     pub revision: String,
+    pub approval_ref: Option<String>,
     pub distance: f64,
     pub image: Option<Asset>,
 }
@@ -149,9 +150,10 @@ pub async fn load_case(
                 u.id AS unit_id,u.step_sha256,u.unit_no,u.unit_kind,u.size_bucket,u.feature_version,u.features
             FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$1 AND u.customer=$2
         ), versions AS (
-            SELECT DISTINCT ON (u.unit_no) d.id AS drawing_id,d.drawing_no,d.revision,u.features <-> q.features AS distance
+            SELECT DISTINCT ON (u.unit_no) d.id AS drawing_id,d.drawing_no,d.revision,d.approval_ref,u.features <-> q.features AS distance
             FROM q JOIN cad_units u ON u.customer=$2 AND u.unit_kind=q.unit_kind AND u.feature_version=q.feature_version AND u.unit_no<>q.unit_no
             JOIN dwg_drawings d ON d.unit_id=u.id WHERE d.pipeline_version=q.pipeline_version AND d.review_status=$3
+                AND ($3 <> 'approved' OR length(btrim(d.approval_ref)) > 0)
             ORDER BY u.unit_no,d.ingested_at DESC,d.id DESC
         ), nearest AS (SELECT * FROM versions ORDER BY distance,drawing_id LIMIT 3),
         reference AS (
