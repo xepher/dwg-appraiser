@@ -49,7 +49,7 @@ flowchart TD
 | 3D 几何解析 | Open CASCADE（OCCT，C++）的 STEP/XDE 接口，首期用 Python 绑定运行独立工作进程。 | 利用成熟的 B-rep 内核提取包围盒、装配实例和可计算的实体体积。孔等工艺特征在代表性零件上验证后纳入检索。 [OCCT STEP 文档](https://dev.opencascade.org/doc/overview/html/occt_user_guides__step.html) |
 | 2D 几何与质检核心 | **Rust**，使用 `rstar` 建立空间索引，裁切与缩放使用 `image`。 | 在统一几何表示上检测文字压线、引线交叉与越界，统计布局指标，执行视图切片、缺陷坐标回映、客户规则校验、评分及纠偏参数计算。历史 DXF 可用 `ezdxf` 转入同一图元格式。 |
 | 审查 API 与任务流 | **Rust（Axum / Tokio）**、PostgreSQL。 | 以固定工作流编排转换、特征提取、检索、规则、视觉与汇总。用数据库持久化任务状态和版本，支持限时、失败重试及可追溯报告。 |
-| 视觉评测与推理 | Python 用于模型评测、训练及推理 API 适配。首期比较可部署的多模态模型，后续验证 Qwen-VL 系列等模型与 vLLM 的版本兼容性。 | 模型判断布局、标注可读性等软性问题，返回结构化候选缺陷。Rust 校验结果、映射坐标并按客户规则汇总。 |
+| 视觉评测与推理 | Python 用于离线评测，Rust 通过回环 Ollama API 调用视觉服务。工作台可指定模型与上下文，未指定的项目采用服务侧设置。 | 模型判断布局、标注可读性等软性问题，返回结构化候选缺陷。Rust 校验结果、映射坐标并按客户规则汇总。 |
 | 数据与文件存储 | Podman 上的 PostgreSQL + `pgvector` 与 RustFS。 | 关系库保存客户规则、可检索的 3D 特征、文件引用及任务记录。RustFS 通过 S3 接口保存 STEP、DWG、DXF、整图与局部切片。 |
 | 报告与人工复核 | TypeScript + Vue 3，CAD 插件调用审查 API。 | Web 看板显示切片、缺陷框与证据，支持反馈。CAD 插件按图纸版本、布局与实体标识高亮定位，并调用已有出图接口。 |
 

@@ -160,13 +160,15 @@ async fn main() -> Result<()> {
         format!("{:x}", Sha256::digest(rules)),
     );
     app.upload = upload_config(&settings, env_file, &root)?;
-    if let Some(url) = settings.get("PHASE2_VISION_URL").filter(|s| !s.is_empty()) {
+    if let Some(url) = settings
+        .get("PHASE2_VISION_URL")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
         app.vision = Some(Vision::new(
             url,
-            required(&settings, "PHASE2_VISION_MODEL")?,
-            setting(&settings, "PHASE2_VISION_PARALLEL", 2_usize)?,
-            setting(&settings, "PHASE2_VISION_SLICES", 5_usize)?,
-            setting(&settings, "PHASE2_VISION_SECONDS", 45_u64)?,
+            settings.get("PHASE2_VISION_MODEL").map(String::as_str),
+            settings.get("PHASE2_VISION_CONTEXT").map(String::as_str),
         )?);
     }
     println!("DWG Phase 2 http://{socket}");

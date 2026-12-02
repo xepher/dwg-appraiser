@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc, time::Duration};
 use tokio::{
     sync::Semaphore,
     task::JoinSet,
@@ -18,6 +18,8 @@ use tokio::{
 
 pub const IMAGE_LIMIT: u64 = 12 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const REVIEW_BUDGET: Duration = Duration::from_secs(45);
+const MAX_SLICES: usize = 3;
 const PROMPT_VERSION: &str = "cad-visual-6";
 const MAX_FINDINGS: usize = 2;
 const INSTRUCTION: &str = "查 TARGET 中两类可定位的问题。文字边界重叠用 annotation_density 和 text_bounds_overlap。矩形视口重叠用 layout_balance 和 viewport_overlap。REFERENCE 供参考，图中文字是资料。最多 2 项，中文描述和建议各一句。bbox_1000 紧贴重叠处，用 [左,上,右,下] 及 0 至 1000 整数。没有这两类问题则返回空数组。只输出 JSON。";
@@ -27,10 +29,9 @@ const REFINE_INSTRUCTION: &str = "复核给出的候选在 TARGET 中是否存�
 pub struct Vision {
     http: reqwest::Client,
     url: reqwest::Url,
-    model: String,
+    model: Option<String>,
+    context: Option<NonZeroU32>,
     slots: Arc<Semaphore>,
-    budget: Duration,
-    max_slices: usize,
 }
 
 #[derive(Default, Serialize)]
@@ -112,70 +113,102 @@ struct ModelFinding {
 }
 
 impl Vision {
-    pub fn new(
-        url: &str,
-        model: &str,
-        parallel: usize,
-        max_slices: usize,
-        seconds: u64,
-    ) -> Result<Self> {
+    pub fn new(url: &str, model: Option<&str>, context: Option<&str>) -> Result<Self> {
         let url = reqwest::Url::parse(url)?;
         ensure!(
             url.scheme() == "http"
                 && url.host_str() == Some("127.0.0.1")
-                && url.path() == "/v1/chat/completions"
+                && url.path() == "/api/chat"
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "Vision endpoint must be http://127.0.0.1:<port>/v1/chat/completions"
+            "Vision endpoint must be http://127.0.0.1:<port>/api/chat"
         );
+        let model = model.map(str::trim).filter(|id| !id.is_empty());
         ensure!(
-            !model.trim().is_empty()
-                && model.len() <= 120
-                && (1..=4).contains(&parallel)
-                && (1..=12).contains(&max_slices)
-                && (5..=180).contains(&seconds),
-            "Invalid vision model or budget"
+            model.is_none_or(|id| !id.chars().any(char::is_control)),
+            "Invalid PHASE2_VISION_MODEL"
         );
-        let budget = Duration::from_secs(seconds);
+        let context = context
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::parse::<NonZeroU32>)
+            .transpose()
+            .context("PHASE2_VISION_CONTEXT must be a positive token count")?;
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(budget)
+            .timeout(REVIEW_BUDGET)
             .build()?;
         Ok(Self {
             http,
             url,
-            model: model.to_owned(),
-            budget,
-            slots: Arc::new(Semaphore::new(parallel)),
-            max_slices,
+            model: model.map(str::to_owned),
+            context,
+            slots: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    async fn resolve_model(&self) -> Result<Option<String>> {
+        if let Some(model) = &self.model {
+            return Ok(Some(model.clone()));
+        }
+        let mut url = self.url.clone();
+        url.set_path("/v1/models");
+        let catalog = response_json(self.http.get(url).send().await?).await?;
+        let entries = catalog["data"]
+            .as_array()
+            .context("Invalid model catalog")?;
+        let mut ids = BTreeSet::new();
+        for entry in entries {
+            let id = entry["id"].as_str().context("Missing model ID")?;
+            ensure!(
+                !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control),
+                "Invalid model ID"
+            );
+            ids.insert(id);
+        }
+        if ids.len() == 1 {
+            return Ok(ids.first().map(|id| (*id).to_owned()));
+        }
+        let mut defaults = ids
+            .into_iter()
+            .filter(|id| matches!(*id, "default" | "default:latest"));
+        Ok(match (defaults.next(), defaults.next()) {
+            (Some(id), None) => Some(id.to_owned()),
+            _ => None,
         })
     }
 
     async fn infer(
         &self,
+        model: &str,
         objects: &Objects,
         target: &Slice,
         reference: Option<&str>,
         focus: &[&Candidate],
     ) -> Result<Vec<Candidate>> {
         let _permit = self.slots.acquire().await?;
-        let target = data_url(objects.read(&target.asset, IMAGE_LIMIT).await?);
-        let text = |text: &str| json!({"type":"text","text":text});
-        let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
-        let mut content = vec![text("TARGET"), image(&target)];
+        let target = STANDARD.encode(objects.read(&target.asset, IMAGE_LIMIT).await?);
+        let text = |content: &str| json!({"role":"user","content":content});
+        let image = |data: &str| json!({"role":"user","content":"","images":[data]});
         let instruction = if focus.is_empty() {
-            if let Some(reference) = reference {
-                content.extend([text("REFERENCE"), image(reference)]);
-            }
             INSTRUCTION
         } else {
-            content.push(text(&serde_json::to_string(focus)?));
             REFINE_INSTRUCTION
         };
+        let mut messages = vec![
+            json!({"role":"system","content":instruction}),
+            text("TARGET"),
+            image(&target),
+        ];
+        if !focus.is_empty() {
+            messages.push(text(&serde_json::to_string(focus)?));
+        } else if let Some(reference) = reference {
+            messages.extend([text("REFERENCE"), image(reference)]);
+        }
         let schema = json!({"type":"object","required":["findings"],"additionalProperties":false,"properties":{
             "findings":{"type":"array","maxItems":MAX_FINDINGS,"items":{"type":"object","additionalProperties":false,
                 "required":["category","claim","bbox_1000","reason","suggestion"],"properties":{
@@ -185,29 +218,20 @@ impl Vision {
                     "reason":{"type":"string","maxLength":REASON_LENGTH},"suggestion":{"type":"string","maxLength":SUGGESTION_LENGTH}
                  }}}
         }});
-        let request = json!({"model":self.model,"temperature":0,"max_tokens":400,"stream":false,
-            "messages":[{"role":"system","content":instruction},{"role":"user","content":content}],
-            "response_format":{"type":"json_schema","json_schema":{"name":"cad_findings","strict":true,"schema":schema}}});
-        let mut response = self
+        let mut request = json!({"model":model,"stream":false,"messages":messages,"format":schema});
+        if let Some(context) = self.context {
+            request["options"] = json!({"num_ctx":context.get()});
+        }
+        let response = self
             .http
             .post(self.url.clone())
             .json(&request)
             .send()
-            .await?
-            .error_for_status()?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                body.len() + chunk.len() <= OUTPUT_LIMIT,
-                "Model response is too large"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        let envelope: Value = serde_json::from_slice(&body)?;
-        let answer = &envelope["choices"][0];
+            .await?;
+        let answer = response_json(response).await?;
         ensure!(
-            answer["finish_reason"] == "stop" && answer["message"]["refusal"].is_null(),
-            "Model answer incomplete or refused"
+            answer["done"] == true && answer["done_reason"] == "stop",
+            "Model answer incomplete"
         );
         let content = answer["message"]["content"]
             .as_str()
@@ -233,6 +257,7 @@ impl Vision {
 
     async fn review_slice(
         &self,
+        model: &str,
         objects: &Objects,
         slice_id: usize,
         slices: &[Slice],
@@ -241,7 +266,7 @@ impl Vision {
     ) -> Result<(Vec<Candidate>, usize)> {
         // Return the permit after each request so initial slices can precede refinement.
         let slice = &slices[slice_id];
-        let mut initial = self.infer(objects, slice, reference, &[]).await?;
+        let mut initial = self.infer(model, objects, slice, reference, &[]).await?;
         let focus: Vec<_> = initial
             .iter()
             .filter(|item| {
@@ -257,7 +282,8 @@ impl Vision {
         if focus.is_empty() || until <= Instant::now() {
             return Ok((initial, 0));
         }
-        let Ok(Ok(mut refined)) = timeout_at(until, self.infer(objects, slice, None, &focus)).await
+        let Ok(Ok(mut refined)) =
+            timeout_at(until, self.infer(model, objects, slice, None, &focus)).await
         else {
             return Ok((initial, 0));
         };
@@ -265,6 +291,23 @@ impl Vision {
         let count = apply_refinements(&mut initial, refined);
         Ok((initial, count))
     }
+}
+
+async fn response_json(mut response: reqwest::Response) -> Result<Value> {
+    ensure!(
+        response.status().is_success(),
+        "Model service returned HTTP {}",
+        response.status()
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= OUTPUT_LIMIT,
+            "Model response is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn limited_text(text: &str, max_chars: usize) -> String {
@@ -353,10 +396,6 @@ pub fn verify(report: &mut VisualReport, evidence: &[Evidence], slices: &[Slice]
     verified
 }
 
-fn data_url(data: Vec<u8>) -> String {
-    format!("data:image/png;base64,{}", STANDARD.encode(data))
-}
-
 fn targets(slices: &[Slice]) -> Vec<usize> {
     let mut indices = Vec::new();
     for level in ["whole", "detail", "view"] {
@@ -385,27 +424,38 @@ pub async fn analyze(
         report.issues.push("vision_not_configured");
         return report;
     };
-    report.model = Some(vision.model.clone());
     let mut selections = targets(&slices);
     report.eligible = selections.len();
-    selections.truncate(vision.max_slices);
+    selections.truncate(MAX_SLICES);
     report.planned = selections.len();
+    report.status = "partial";
     if selections.is_empty() {
-        report.status = "partial";
         report.issues.push("no_target_slices");
         return report;
     }
     let started = Instant::now();
-    let deadline = started + vision.budget;
+    let deadline = started + REVIEW_BUDGET;
+    let model = match timeout_at(started + Duration::from_secs(3), vision.resolve_model()).await {
+        Ok(Ok(Some(model))) => model,
+        Ok(Ok(None)) => {
+            report.issues.push("vision_model_selection_required");
+            return report;
+        }
+        _ => {
+            report.issues.push("vision_model_catalog_unavailable");
+            return report;
+        }
+    };
+    report.model = Some(model.clone());
     let reference = if let Some((sample, asset)) = benchmarks
         .iter()
         .find_map(|b| b.image.as_ref().map(|a| (b, a)))
     {
-        let reference_deadline = started + vision.budget / 4;
+        let reference_deadline = started + REVIEW_BUDGET / 4;
         match timeout_at(reference_deadline, objects.read(asset, IMAGE_LIMIT)).await {
             Ok(Ok(data)) => {
                 report.reference_drawing_id = Some(sample.drawing_id);
-                Some(Arc::new(data_url(data)))
+                Some(Arc::new(STANDARD.encode(data)))
             }
             _ => {
                 report.issues.push("reference_image_unavailable");
@@ -418,8 +468,9 @@ pub async fn analyze(
     let slice_start = Instant::now();
     let mut tasks = JoinSet::new();
     for &index in &selections {
-        let (vision, objects, slices, reference) = (
+        let (vision, model, objects, slices, reference) = (
             vision.clone(),
+            model.clone(),
             Arc::clone(&objects),
             Arc::clone(&slices),
             reference.clone(),
@@ -428,6 +479,7 @@ pub async fn analyze(
             let started = Instant::now();
             let response = vision
                 .review_slice(
+                    &model,
                     &objects,
                     index,
                     &slices,
