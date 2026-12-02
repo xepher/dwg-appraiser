@@ -91,6 +91,11 @@ def validate_roundtrip(original: Path, decoded: Path):
         raise ValueError("DWG round-trip changed fixture geometry or a labeled defect")
 
 
+def fixture_case(index):
+    defect = (None, None, None, None, *CATEGORIES)[index - 1]
+    return (80 + index * 4, 54 + index * 2, 9 + index), defect
+
+
 def generate(output: Path, converter: Path, decoder: Path, policy_path: Path, customer: str):
     if not customer.strip() or len(customer) > 120:
         raise ValueError("Provide a valid synthetic customer")
@@ -105,10 +110,10 @@ def generate(output: Path, converter: Path, decoder: Path, policy_path: Path, cu
               "visual_weight": 0}
     write_json(output / "rules.json", policy)
     samples, cases = [], []
-    for index, defect in enumerate((None, None, None, None, *CATEGORIES), 1):
+    for index in range(1, len(CATEGORIES) + 5):
         unit = f"MACHINE-{index:02d}"
         step, dxf, dwg = (output / f"{unit}.{suffix}" for suffix in ("step", "dxf", "dwg"))
-        dimensions = (80 + index * 4, 54 + index * 2, 9 + index)
+        dimensions, defect = fixture_case(index)
         write_box(step, dimensions)
         truth = write_drawing(dxf, dimensions[0], dimensions[1], defect)
         result = subprocess.run([str(converter), "--as", "r2000", "-o", dwg.name, dxf.name],

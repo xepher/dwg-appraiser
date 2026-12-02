@@ -91,7 +91,7 @@ $env:PHASE2_DWG_CONVERTER = $converter
 
 工作台默认监听 `http://127.0.0.1:8092`，可通过 `PHASE2_PORT` 修改端口。每个进程使用一个客户范围。正式过审标杆使用 `approved` 范围，公开验证显式使用 `pilot`。服务在原 PostgreSQL 中创建 `phase2_reviews`，RustFS 继续提供相同内容寻址的图像。已有图纸可直接审查。
 
-配置 `PHASE2_DWG_CONVERTER` 后启用文件上传，每个文件上限 32 MiB。转换会在 `AC1015` 的 DXF 副本中清理根字典的空名零引用。相同图号、版本和文件内容的上传会复用目录记录，保留其来源与审核状态。工作目录默认为 `.phase2`，可用 `PHASE2_WORK_DIR` 指定。本机导入的总时限由 `PHASE2_INGEST_SECONDS` 控制，默认 900 秒。超时任务保留在历史中，可重新提交。使用 Cargo 自定义目标时，用 `PHASE2_CORE_DIR` 指定含 Phase 1 Rust 程序的构建目录。
+配置 `PHASE2_DWG_CONVERTER` 后启用文件上传，每个文件上限 32 MiB。转换会在 `AC1015` 的 DXF 副本中清理根字典的空名零引用。相同图号、版本和文件内容的上传会复用目录记录，保留来源与人工审核结论。工作目录默认为 `.phase2`，可用 `PHASE2_WORK_DIR` 指定。本机导入的总时限由 `PHASE2_INGEST_SECONDS` 控制，默认 900 秒。超时任务保留在历史中，可重新提交。使用 Cargo 自定义目标时，用 `PHASE2_CORE_DIR` 指定含 Phase 1 Rust 程序的构建目录。
 
 上传时并行提取 STEP 特征和 DWG 图面。图面渲染使用确定的画布范围，按绘制顺序批量处理同样式线段，保留图纸分辨率和切片坐标。图纸入库后，并行执行布局规则和视觉审查。
 
@@ -100,6 +100,26 @@ $env:PHASE2_DWG_CONVERTER = $converter
 默认规则在 `phase2/pilot-rules.json`。可用 `PHASE2_RULES` 指定有明确版本的客户规则，填写允许的图幅、出图比例、必填图层和标题栏属性，以及图元缺陷阈值。`title_block_names` 可列出一个或多个标题栏块，必填属性在指定块内汇总。省略块名时，规则按单个匹配度最高的属性块校验。默认试跑规则的必填图层和标题栏属性为空，报告将其标记为未配置。旧版图元清单缺少引线来源类型时，相关检查显示证据不足。可从 Phase 1 重新导入图纸获得新增元数据。
 
 `model_space_exempt_rules` 可声明只对 `Model` 布局豁免的规则，支持 `frame`、`paper`、`scale`、`layers`、`title`、`outside_frame`。自动标为 `not_applicable` 的项目从适用规则数中扣除。其他项目保留缺证据或未配置的原因。报告的 `score.assessment` 为 `scored`、`rules_reference` 或 `insufficient_evidence`。只有适用规则都有结论、所有布局都有覆盖且启用的视觉计分条件已满足时才给出总分。证据不足时仍可查看有效规则的参考分与已发现的缺陷。
+
+### CAD 字体下载
+
+在 Web 服务使用的 `--env-file` 中设置 `PHASE1_FONT_CATALOG`，值为仓库外的字体清单绝对路径。Phase 1 命令行导入也读取这一配置。清单按 DWG 文字样式中的字体文件名指定可下载的原字体，文件名匹配忽略大小写。用有权供图纸渲染使用的字体文件及其实际 SHA-256 填写清单。
+
+```json
+{
+  "schema_version": 1,
+  "fonts": {
+    "example-cad.shx": {
+      "url": "https://cad-fonts.example/fonts/example-cad.shx",
+      "sha256": "<字体文件的 64 位十六进制 SHA-256>"
+    }
+  }
+}
+```
+
+上传时，渲染进程按清单获取 SHX、TTF 或 OTF，清单条目以指定的 SHA-256 为准。字体 URL 须能由服务直连并直接返回文件。单个文件上限 16 MiB，每张图纸共享下载时间预算。渲染前核对 SHA-256 和文件格式，再在应用进程内加载字体。`PHASE1_FONT_CACHE` 可指定仓库外的缓存目录，Windows 默认使用 `%LOCALAPPDATA%\dwg-appraiser\fonts`，其他平台默认使用 `$XDG_CACHE_HOME/dwg-appraiser/fonts` 或 `~/.cache/dwg-appraiser/fonts`。后续导入复用散列匹配的缓存。
+
+下载失败、缺少所需字符、存在 Big Font 或文字内联字体无法核实时，报告保留「疑似字体替换」提示。给旧图补上字体清单或修改原字体的 SHA-256 后，重新上传同一版本的 STEP 和 DWG。字体校验通过且其余图面证据通过核对时，服务刷新目录切片并生成新报告。图元更新时，原机器凭证失效并重建相应基线。历史报告按各自的图像快照查阅。用于 Phase 3 复算时，从刷新后的目录生成新报告。
 
 ### 本机视觉审查
 
@@ -149,6 +169,40 @@ uv run --locked python -m phase2.acceptance evaluate <标注文件.json>
 `--location-iou` 使用本次约定的区域重合阈值。每个样本填写 `annotation_ref` 和 `defects`，缺陷项含 `category`、`layout` 及可选的 `layout_bounds`。制图员在 `matches` 填写确认的一一对应关系，例如 `{"defect": 0, "finding": 0}`。索引从 0 开始，告警按报告 `findings`、各切片的 `unlocalized`、`unverified` 顺序连续编号。定位命中率以已匹配且提供定位标注的缺陷为分母。正面积框核验 IoU，规则输出点或线时核验是否落在标注区域内。确认命中的待定位告警计入召回，但其定位计为未命中。
 
 在 `baseline_review` 填写制图员核验记录的 `approval_ref`、抽查条目数 `checked` 和相符条目数 `agreed`。`workload_ref` 引用记录了硬件、并发、图纸规模、缓存条件和采样的验收记录，`latency_complexities` 列出本次纳入复杂图纸时延统计的 `complexity` 值。工具核对报告 SHA-256、带凭证的 Top-3 过审标杆、视觉覆盖、质量指标和时延。结果 `pass`、`fail`、`blocked` 的退出码分别为 0、1、2。命令用法错误的退出码为 64。缺失或无效的验收证据会在 JSON 中列出。
+
+## Phase 3 机器反馈
+
+### 出图接入与持续采集
+
+出图系统提交新版本时带上 `previous_review_id`。目录审查通过 `POST /api/reviews` 的 JSON 字段传入，文件上传通过 `POST /api/uploads` 的同名表单字段传入。前版须为同一客户的已完成报告。服务将该关系和新任务一起持久化。版本先后以出图系统提供的关系为准。
+
+```json
+{"drawing_id":108,"previous_review_id":101}
+```
+
+```powershell
+cargo build --release --locked --bin phase3-compare
+uv run --locked python -m phase3.collector --env-file $settings --customer <客户> --policy <rules.json> --compare-bin target/release/phase3-compare.exe --outline-layer OUTLINE
+uv run --locked python -m phase3.dataset --env-file $settings --customer <客户> --policy <rules.json> --output <仓库外的样本集.zip>
+```
+
+采集器持续处理该客户及策略的终态任务。可用 `--once` 处理当前队列后退出。收集状态持久保存，重复审查沿用已有版本证据，短暂的对象读取异常延迟重试。`phase3.feedback --pairs` 可单独复算既有报告，配对清单形如 `{"schema_version":1,"pairs":[{"before_review":101,"after_review":108}]}`。两种方式均以相同 STEP、图号、源散列和规则版本为依据。
+
+单实体毫米制 `Model` 图沿用 STEP 矩形轮廓核验，边界坐标公差为 0.01 毫米。多布局和装配图按已知且单位一致的共同布局复算检查，按矩形视口边界和投影识别对应视口，再按几何、图层及内容匹配对应图元，允许 CAD 句柄重新编号。视口、单位、几何锚点或布局变化会记录为比较状态。后版须无已知规则失败，可比较布局中从失败变为零残余的规则才能形成修复样本。当前修复标签覆盖文字压线、引线交叉、越界和标题栏缺项。
+
+导出 ZIP 含可校验的整图 PNG、修复坐标、规则证据和前后版散列。同一客户和图号的所有版本按分组 SHA-256 固定分入训练或留出集。样本库持续检查批次间重复内容，留出组在收集和打包时核对该客户的当前及历史标杆。相同源报告和资产可重复生成字节一致的样本包。
+
+### 固定留出集评测
+
+用 `phase2.machine generate` 生成四类确定性规则的真值，或用 `phase3.visual_fixtures` 生成文字边界交叠、矩形视口交叠及干净对照。两者均需实际 DWG 转换和回读。`prepare` 为同一真值生成 Phase 1 留出组导入清单。按基线和候选配置分别完成这批图纸的 Phase 2 审查，每组保存 `{"schema_version":1,"policy_sha256":"<散列>","reviews":[101,102]}`，其中 ID 数量应匹配完整评测集。
+
+```powershell
+uv run --locked python -m phase3.visual_fixtures <视觉样件目录> --converter <dxf2dwg.exe> --decoder <dwg2dxf.exe> --customer <独立验收客户>
+uv run --locked python -m phase3.evaluate prepare --truth <truth.json> --output <留出导入清单.json>
+uv run --locked python -m phase3.evaluate compare --env-file $settings --truth <truth.json> --decoder <dwg2dxf.exe> --baseline <基线任务清单.json> --candidate <候选任务清单.json> --output <评测结果.json>
+```
+
+评测器根据固定设计重新生成真值，再读回实际 DWG，核对两组报告用的是同一批留出图纸和当时的完整证据。输出召回、误报占比、定位命中率及差值，各图附漏检和误报明细。视觉指标覆盖可独立测量的两类几何声称。当前真值范围为程序生成且回读验证的样件。规模化验收仍以约定的 2,000～5,000 条经核验样本和真实图纸覆盖为依据。
 
 ## 验证
 

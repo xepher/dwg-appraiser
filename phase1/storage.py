@@ -85,6 +85,62 @@ class Objects:
         return {"key": key, "sha256": digest, "bytes": size}
 
 
+def improves_font_evidence(old, new):
+    layouts = {item["layout"]: item for item in new.get("layouts", [])}
+    if not any(item.get("verified_fonts") for item in layouts.values()):
+        return False
+    previous = {item["layout"]: item for item in old.get("layouts", [])}
+    if previous.keys() != layouts.keys() or old.get("unrendered_layouts", []) != new.get("unrendered_layouts", []):
+        return False
+    improved = False
+    for name, item in layouts.items():
+        before = previous[name]
+        missing = set(before.get("unverified_fonts", []))
+        remaining = set(item.get("unverified_fonts", []))
+        verified = item.get("verified_fonts", {})
+        previous_verified = before.get("verified_fonts", {})
+        restored = missing - remaining
+        previous_flags = set(before.get("flags", [])) - {"font_substitution_possible"}
+        current_flags = set(item.get("flags", [])) - {"font_substitution_possible"}
+        previous_units = before.get("units")
+        if (not remaining.issubset(missing) or not restored.issubset(verified)
+                or not previous_verified.keys() <= verified.keys() or previous_flags != current_flags
+                or (previous_units is not None and previous_units != item.get("units"))):
+            return False
+        improved |= bool(restored) or verified != previous_verified
+    return improved
+
+
+def replace_slices(conn, drawing_id, slices):
+    conn.execute("DELETE FROM dwg_slices WHERE drawing_id = %s", (drawing_id,))
+    with conn.cursor() as cursor:
+        cursor.executemany("""
+            INSERT INTO dwg_slices (drawing_id, layout, filename, level, object_key, width, height, mapping)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """, [(drawing_id, s["layout"], s["file"], s["level"], s["asset"]["key"], s["width"],
+                     s["height"], Jsonb(s)) for s in slices])
+
+
+def refresh_fonts(conn, customer, existing, metrics, assets, slices):
+    scope, approval = existing["review_status"], existing["approval_ref"]
+    if not improves_font_evidence(existing["assets"], assets):
+        return scope
+    regenerated = {key: assets[key] for key in ("dxf", "conversion", "layouts", "unrendered_layouts")}
+    refreshed = existing["assets"] | regenerated
+    refreshed.pop("machine_reference", None)
+    revoked = scope == "approved" and (approval or "").startswith(MACHINE_APPROVAL_PREFIX)
+    status, approval = ("pending", None) if revoked else (scope, approval)
+    drawing_id = existing["id"]
+    conn.execute("UPDATE dwg_drawings SET metrics=%s, assets=%s, review_status=%s, approval_ref=%s WHERE id=%s",
+                 (Jsonb(metrics), Jsonb(refreshed), status, approval, drawing_id))
+    replace_slices(conn, drawing_id, slices)
+    if scope in ("approved", "pilot"):
+        from phase1.catalog import rebuild_baselines
+
+        rebuild_baselines(conn, customer, scope)
+    return status
+
+
 def store_sample(conn, sample, model, drawing, measurements, features, metrics, assets, slices, *, keep_existing=False):
     approval = sample.get("approval_ref")
     if isinstance(approval, str) and approval.startswith(MACHINE_APPROVAL_PREFIX):
@@ -128,11 +184,13 @@ def store_sample(conn, sample, model, drawing, measurements, features, metrics, 
                    Jsonb(metrics), Jsonb(assets), keep_existing)).fetchone()
         if record is None and keep_existing:
             existing = conn.execute("""
-                SELECT id, review_status FROM dwg_drawings
+                SELECT id, review_status, approval_ref, assets FROM dwg_drawings
                 WHERE unit_id = %s AND drawing_no = %s AND revision = %s AND dwg_sha256 = %s AND pipeline_version = %s
+                FOR UPDATE
                 """, params=drawing_key).fetchone()
             if existing is not None:
-                return unit["id"], existing["id"], existing["review_status"]
+                status = refresh_fonts(conn, sample["customer"], existing, metrics, assets, slices)
+                return unit["id"], existing["id"], status
         if record is None:
             raise ValueError("Drawing write returned no id")
         status, approval_ref = sample["review_status"], sample.get("approval_ref")
@@ -144,13 +202,7 @@ def store_sample(conn, sample, model, drawing, measurements, features, metrics, 
                          (status, approval_ref, record["id"]))
         else:
             status = record["review_status"]
-        conn.execute("DELETE FROM dwg_slices WHERE drawing_id = %s", (record["id"],))
-        with conn.cursor() as cursor:
-            cursor.executemany("""
-                INSERT INTO dwg_slices (drawing_id, layout, filename, level, object_key, width, height, mapping)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """, [(record["id"], s["layout"], s["file"], s["level"], s["asset"]["key"], s["width"],
-                         s["height"], Jsonb(s)) for s in slices])
+        replace_slices(conn, record["id"], slices)
         if revoked:
             from phase1.catalog import rebuild_baselines
 

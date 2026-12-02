@@ -53,7 +53,7 @@ def rectangular_xy_outline(entity, dimensions):
     return edges == {(0, 1), (1, 2), (2, 3), (0, 3)}
 
 
-def geometry_document(objects, customer, asset):
+def geometry_bytes(objects, customer, asset):
     digest, key, size = (asset[k] for k in ("sha256", "key", "bytes"))
     namespace = sha256(customer.encode()).hexdigest()[:32]
     prefix = f"{namespace}/{digest[:2]}/{digest}"
@@ -71,7 +71,14 @@ def geometry_document(objects, customer, asset):
             raw = stream.read(MAX_GEOMETRY_BYTES + 1)
         if len(raw) > MAX_GEOMETRY_BYTES:
             raise ValueError("Decoded geometry exceeds the machine verifier's scope")
-    return json.loads(raw)
+    return raw
+
+
+def geometry_document(objects, customer, asset):
+    try:
+        return json.loads(geometry_bytes(objects, customer, asset))
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Invalid CAD geometry JSON") from error
 
 
 def verify_record(drawing, report, policy_hash, objects, customer, outline_layer):

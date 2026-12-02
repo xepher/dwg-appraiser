@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS phase2_reviews (
     CHECK ((status IN ('complete','partial')) = (report IS NOT NULL))
 );
 ALTER TABLE IF EXISTS oem_baselines ADD COLUMN IF NOT EXISTS policy_sha256 text;
+ALTER TABLE phase2_reviews ADD COLUMN IF NOT EXISTS previous_review_id bigint REFERENCES phase2_reviews(id);
 CREATE INDEX IF NOT EXISTS phase2_reviews_customer ON phase2_reviews (customer, id DESC);
+CREATE INDEX IF NOT EXISTS phase2_reviews_revision_links ON phase2_reviews (customer, id)
+    WHERE previous_review_id IS NOT NULL AND status IN ('complete','partial');
 COMMIT;
 ";
 
@@ -83,6 +86,8 @@ pub struct Case {
 pub struct Job {
     pub id: i64,
     pub drawing_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_review_id: Option<i64>,
     pub status: String,
     pub report: Option<Value>,
     pub error: Option<String>,
@@ -197,11 +202,21 @@ pub async fn load_case(
     .transpose()
 }
 
-pub async fn create_job(db: &Client, customer: &str, drawing: Option<i64>) -> Result<Option<i64>> {
-    let row = db.query_opt("INSERT INTO phase2_reviews (customer,drawing_id,status)
-        SELECT $1,$2::bigint,'running' WHERE $2::bigint IS NULL OR EXISTS (
+pub async fn create_job(
+    db: &Client,
+    customer: &str,
+    drawing: Option<i64>,
+    previous_review: Option<i64>,
+) -> Result<Option<i64>> {
+    let row = db.query_opt("INSERT INTO phase2_reviews (customer,drawing_id,status,previous_review_id)
+        SELECT $1,$2::bigint,'running',$3::bigint
+        WHERE ($2::bigint IS NULL OR EXISTS (
             SELECT FROM dwg_drawings d JOIN cad_units u ON u.id=d.unit_id WHERE d.id=$2 AND u.customer=$1
-        ) RETURNING id",&[&customer,&drawing]).await?;
+        )) AND ($3::bigint IS NULL OR EXISTS (
+            SELECT FROM phase2_reviews p JOIN dwg_drawings d ON d.id=p.drawing_id JOIN cad_units u ON u.id=d.unit_id
+            WHERE p.id=$3 AND p.customer=$1 AND u.customer=$1 AND p.status IN ('complete','partial')
+                AND ($2::bigint IS NULL OR d.id<>$2)
+        )) RETURNING id", &[&customer,&drawing,&previous_review]).await?;
     Ok(row.map(|r| r.get(0)))
 }
 
@@ -237,7 +252,7 @@ pub async fn finish(
 pub async fn job(db: &Client, customer: &str, id: i64) -> Result<Option<Job>> {
     let row = db
         .query_opt(
-            "SELECT id,drawing_id,status,report,error,created_at::text,finished_at::text
+            "SELECT id,drawing_id,status,report,error,created_at::text,finished_at::text,previous_review_id
         FROM phase2_reviews WHERE id=$1 AND customer=$2",
             &[&id, &customer],
         )
@@ -250,6 +265,7 @@ pub async fn job(db: &Client, customer: &str, id: i64) -> Result<Option<Job>> {
         error: r.get(4),
         created_at: r.get(5),
         finished_at: r.get(6),
+        previous_review_id: r.get(7),
     }))
 }
 

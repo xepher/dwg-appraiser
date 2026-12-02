@@ -1,5 +1,5 @@
 {
-  "include": ["phase1", "phase2", "tests"],
+  "include": ["phase1", "phase2", "phase3", "tests"],
   "venvPath": ".",
   "venv": ".venv",
   "pythonVersion": "3.12"

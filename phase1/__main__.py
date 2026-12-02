@@ -18,6 +18,7 @@ from psycopg import Error as DatabaseError
 from psycopg import OperationalError
 
 from phase1.catalog import rebuild_baselines, retrieve
+from phase1.font_assets import FontCatalog
 from phase1.ingest import ingest_sample, load_samples, write_json
 from phase1.schema import init_schema
 from phase1.storage import Objects, connect, environment
@@ -109,6 +110,7 @@ def run(args, settings):
         if args.action == "locate":
             return locate(conn, args.customer, args.drawing_id, args.slice, args.u, args.v), 0
         objects = Objects(settings)
+        font_catalog = FontCatalog.from_settings(settings)
         args.work_dir.mkdir(parents=True, exist_ok=True)
         samples = list(load_samples(args.manifest.resolve()))
         converter, core_dir = args.converter.resolve(strict=True), args.core_dir.resolve(strict=True)
@@ -116,7 +118,7 @@ def run(args, settings):
         for sample in samples:
             try:
                 done.append(ingest_sample(conn, objects, sample, converter, core_dir, args.work_dir.resolve(),
-                                          keep_existing=args.keep_existing))
+                                          keep_existing=args.keep_existing, font_catalog=font_catalog))
             except (BotoCoreError, ClientError, DatabaseError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 failed.append({"unit_no": sample["unit_no"], "error": str(exc)})
         report = {"processed": done, "failed": failed}

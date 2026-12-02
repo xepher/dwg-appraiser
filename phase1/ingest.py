@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import orjson
 
 from phase1.cad import convert_dwg, export_sheets
+from phase1.font_assets import FontCatalog
 from phase1.storage import FEATURE_VERSION, PIPELINE_VERSION, store_sample
 
 GEOMETRY_COMPRESSION_THRESHOLD = 16 * 1024**2
@@ -154,7 +155,8 @@ def aggregate_metrics(sheets):
             "viewport_count": len(scales), "viewport_scale_median": statistics.median(scales) if scales else None}
 
 
-def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: Path, *, keep_existing=False):
+def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: Path, *,
+                  keep_existing=False, font_catalog: FontCatalog | None = None):
     suffix = ".exe" if sys.platform == "win32" else ""
     with TemporaryDirectory(prefix="cad-", dir=work) as temporary, ThreadPoolExecutor(max_workers=1) as worker:
         root = Path(temporary)
@@ -167,7 +169,7 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
         conversion = convert_dwg(dwg, dxf, converter)
         if features_job.done():
             features_job.result()
-        sheets, unrendered = export_sheets(dxf, root)
+        sheets, unrendered = export_sheets(dxf, root, font_catalog=font_catalog)
         reports, slices = [], []
         image_paths = {}
         for sheet in sheets:
@@ -198,6 +200,8 @@ def ingest_sample(conn, objects, sample, converter: Path, core_dir: Path, work: 
             report["unsupported_viewports"] = sheet["unsupported_viewports"]
             report["ambiguous_sheet_viewports"] = sheet["ambiguous_sheet_viewports"]
             report["unverified_fonts"] = sheet["unverified_fonts"]
+            if "verified_fonts" in sheet:
+                report["verified_fonts"] = sheet["verified_fonts"]
             report.pop("slices")
         flags = {f for report in reports for f in report["flags"]}
         if unrendered:

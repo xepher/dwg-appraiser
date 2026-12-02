@@ -172,6 +172,7 @@ async fn history(State(app): State<Arc<App>>) -> Api<Json<Vec<Value>>> {
 #[serde(deny_unknown_fields)]
 struct ReviewRequest {
     drawing_id: i64,
+    previous_review_id: Option<i64>,
 }
 
 fn reserve(app: &App) -> Api<OwnedSemaphorePermit> {
@@ -188,10 +189,15 @@ async fn start_review(
     Json(input): Json<ReviewRequest>,
 ) -> Api<(StatusCode, Json<Value>)> {
     let permit = reserve(&app)?;
-    let id = store::create_job(&app.db, &app.customer, Some(input.drawing_id))
-        .await
-        .map_err(ApiError::server)?
-        .ok_or_else(ApiError::not_found)?;
+    let id = store::create_job(
+        &app.db,
+        &app.customer,
+        Some(input.drawing_id),
+        input.previous_review_id,
+    )
+    .await
+    .map_err(ApiError::server)?
+    .ok_or_else(ApiError::not_found)?;
     tokio::spawn(execute(
         app,
         id,
@@ -225,11 +231,10 @@ async fn start_upload(
     .await
     .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "上传超时。"))?
     .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
-    let id = store::create_job(&app.db, &app.customer, None)
+    let id = store::create_job(&app.db, &app.customer, None, input.previous_review_id)
         .await
         .map_err(ApiError::server)?
-        .context("Could not create upload task")
-        .map_err(ApiError::server)?;
+        .ok_or_else(ApiError::not_found)?;
     tokio::spawn(execute(app, id, JobInput::Files(input), permit));
     Ok((StatusCode::ACCEPTED, Json(json!({"id":id}))))
 }

@@ -41,6 +41,7 @@ impl std::error::Error for IngestTimeout {}
 pub struct Upload {
     workspace: tempfile::TempDir,
     manifest: Value,
+    pub previous_review_id: Option<i64>,
 }
 
 pub async fn parse(mut form: Multipart, config: &UploadSettings, customer: &str) -> Result<Upload> {
@@ -48,11 +49,12 @@ pub async fn parse(mut form: Multipart, config: &UploadSettings, customer: &str)
     let mut unit = None;
     let mut revision = None;
     let mut kind = None;
+    let mut previous_review = None;
     let mut step = false;
     let mut dwg = false;
     while let Some(mut field) = form.next_field().await? {
         match field.name() {
-            Some("unit_no" | "revision" | "unit_kind") => {
+            Some("unit_no" | "revision" | "unit_kind" | "previous_review_id") => {
                 let name = field.name().unwrap_or_default().to_owned();
                 let mut buffer = Vec::new();
                 while let Some(chunk) = field.chunk().await? {
@@ -70,7 +72,8 @@ pub async fn parse(mut form: Multipart, config: &UploadSettings, customer: &str)
                 let target = match name.as_str() {
                     "unit_no" => &mut unit,
                     "revision" => &mut revision,
-                    _ => &mut kind,
+                    "unit_kind" => &mut kind,
+                    _ => &mut previous_review,
                 };
                 ensure!(target.replace(text).is_none(), "表单字段重复。");
             }
@@ -120,9 +123,19 @@ pub async fn parse(mut form: Multipart, config: &UploadSettings, customer: &str)
     );
     let manifest = json!({"schema_version":1,"samples":[{"customer":customer,"unit_no":unit,"revision":revision,"unit_kind":kind,
         "step":"source.step","dwg":"source.dwg","step_source":"phase2-upload","dwg_source":"phase2-upload","review_status":"pending"}]});
+    let previous_review_id = previous_review
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .context("前版报告 ID 必须是正整数。")
+        })
+        .transpose()?;
     Ok(Upload {
         workspace,
         manifest,
+        previous_review_id,
     })
 }
 

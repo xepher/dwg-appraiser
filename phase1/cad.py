@@ -7,12 +7,14 @@ import shutil
 import subprocess
 from collections import Counter
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import cast
 
 import numpy as np
 from ezdxf.addons.drawing import config, recorder
 from ezdxf.addons.drawing.frontend import Frontend
 from ezdxf.addons.drawing.properties import RenderContext
+from ezdxf.entities.attrib import BaseAttrib
 from ezdxf.entities.insert import Insert
 from ezdxf.entities.lwpolyline import LWPolyline
 from ezdxf.entities.mtext import MText
@@ -22,8 +24,11 @@ from ezdxf.entities.viewport import Viewport
 from ezdxf.filemanagement import readfile
 from ezdxf.fonts import fonts
 from ezdxf.lldxf.const import VSF_PERSPECTIVE_MODE
+from ezdxf.lldxf.validator import make_table_key
 from ezdxf.math import BoundingBox2d
+from ezdxf.tools.text import MTextContext, MTextParser, TokenType
 
+from phase1.font_assets import CachedFont, FontCatalog, font_key
 from phase1.legacy_dxf import strip_null_root_entries
 from phase1.raster import render_png
 
@@ -83,8 +88,12 @@ def segments(record):
 
 
 class SheetRecorder(recorder.Recorder):
-    def __init__(self):
+    def __init__(self, configured_styles: dict[str, CachedFont | None] | None = None):
         super().__init__()
+        self.check_inline_fonts = configured_styles is not None
+        self.configured_styles = configured_styles or {}
+        self.unverified_styles: set[str] = set()
+        self.inline_fonts: set[str] = set()
         self.viewport = None
         self.item_stack = []
         self.entities = []
@@ -102,6 +111,18 @@ class SheetRecorder(recorder.Recorder):
             item["segments"] = pieces[0]
         elif pieces:
             item["segments"] = np.concatenate(pieces)
+
+    def record_font_evidence(self, entity, plain_text: str):
+        style = make_table_key(entity.dxf.style)
+        font = self.configured_styles.get(style)
+        text_entity = entity
+        if isinstance(entity, BaseAttrib) and entity.has_embedded_mtext_entity:
+            text_entity = entity.virtual_mtext_entity()
+            plain_text = entity.plain_mtext()
+        inline_fonts = inline_text_fonts(text_entity)
+        self.inline_fonts.update(inline_fonts)
+        if font and (inline_fonts or not font.supports(plain_text)):
+            self.unverified_styles.add(style)
 
     def store(self, record, properties):
         super().store(record, properties)
@@ -137,8 +158,10 @@ class SheetRecorder(recorder.Recorder):
                 "text_style": None,
             }
             if isinstance(entity, (MText, Text)):
-                item["text"] = entity.plain_text()
+                item["text"] = cast(str, entity.plain_text())
                 item["text_style"] = entity.dxf.style
+                if self.check_inline_fonts:
+                    self.record_font_evidence(entity, item["text"])
                 height = entity.dxf.char_height if isinstance(entity, MText) else entity.dxf.height
                 item["text_height"] = height * (viewport["scale"] if viewport else 1.0)
             self.item_stack[-1] = (entity, item)
@@ -160,7 +183,11 @@ class SheetFrontend(Frontend):
             image_policy=config.ImagePolicy.IGNORE,
             max_flattening_distance=FLATTENING_DISTANCE,
         )
-        super().__init__(RenderContext(document), backend, drawing_config)
+        context = RenderContext(document)
+        for style, resource in backend.configured_styles.items():
+            if resource is not None:
+                context.fonts[style] = resource.face
+        super().__init__(context, backend, drawing_config)
         self.viewports = []
         self.sheet_backend = backend
 
@@ -264,8 +291,54 @@ def sheet_flags(document, layouts, frontend, omitted, ambiguous, unverified_font
     return flags
 
 
-def export_sheets(dxf: Path, output: Path):
+def inline_text_fonts(entity) -> set[str]:
+    if not isinstance(entity, MText) or r"\f" not in entity.text.lower():
+        return set()
+    context = MTextContext()
+    base_face = context.font_face
+    families = {PureWindowsPath(token.ctx.font_face.family).name for token in MTextParser(entity.text, context)
+                if token.type in (TokenType.WORD, TokenType.STACK) and token.ctx.font_face is not base_face}
+    families.discard("")
+    return families
+
+
+def prepare_styles(document, font_catalog):
+    if font_catalog is None:
+        return None
+    style_fonts = {make_table_key(style.dxf.name): font_key(style.dxf.font) for style in document.styles}
+    candidates = set(style_fonts.values()) & font_catalog.sources.keys()
+    used = set()
+    if len(candidates) > 1:
+        used = {style_fonts.get(make_table_key(entity.dxf.style))
+                for entity in document.entitydb.values() if isinstance(entity, (MText, Text)) and entity.is_alive}
+    preferred = candidates & used
+    prepared = font_catalog.prepare(sorted(preferred) + sorted(candidates - preferred))
+    return {style: prepared[name] for style, name in style_fonts.items() if name in prepared}
+
+
+def sheet_fonts(document, backend):
+    styles = {make_table_key(style.dxf.name): style for style in document.styles}
+    visible = {make_table_key(entity["text_style"]) for entity in backend.entities if entity["text_style"]}
+    requested, unverified, verified = set(backend.inline_fonts), set(backend.inline_fonts), {}
+    for key in visible & styles.keys():
+        style = styles[key]
+        if bigfont := style.dxf.bigfont:
+            requested.add(bigfont)
+            unverified.add(bigfont)
+        if not (name := style.dxf.font):
+            continue
+        requested.add(name)
+        loaded = backend.configured_styles.get(key)
+        if loaded and key not in backend.unverified_styles:
+            verified[name] = loaded.sha256
+        elif key in backend.configured_styles or not fonts.font_manager.has_font(name):
+            unverified.add(name)
+    return sorted(requested), sorted(unverified), {name: digest for name, digest in verified.items() if name not in unverified}
+
+
+def export_sheets(dxf: Path, output: Path, *, font_catalog: FontCatalog | None = None):
     document = readfile(dxf)
+    configured_styles = prepare_styles(document, font_catalog)
     sheets = []
     unrendered = []
     model = document.modelspace()
@@ -275,7 +348,7 @@ def export_sheets(dxf: Path, output: Path):
             break
         sheet_viewports = [vp for vp in sheet.query("VIEWPORT") if isinstance(vp, Viewport) and vp.dxf.id == 1]
         ambiguous = [vp.dxf.handle for vp in sheet_viewports if vp.dxf.status > 1 or len(sheet_viewports) > 1]
-        backend = SheetRecorder()
+        backend = SheetRecorder(configured_styles)
         frontend = SheetFrontend(document, backend)
         omitted_viewports, has_model_views = render_layout(frontend, sheet)
         player = backend.player()
@@ -293,10 +366,7 @@ def export_sheets(dxf: Path, output: Path):
         png = output / f"{slug}.png"
         render = render_png(player, bounds, paper, png)
         inventory = Counter(entity.dxftype() for entity in sheet)
-        visible_styles = {entity["text_style"] for entity in backend.entities if entity["text_style"]}
-        requested_fonts = sorted({style.dxf.font for style in document.styles
-                                  if style.dxf.name in visible_styles and style.dxf.font})
-        unverified_fonts = [name for name in requested_fonts if not fonts.font_manager.has_font(name)]
+        requested_fonts, unverified_fonts, verified_fonts = sheet_fonts(document, backend)
         flags = sheet_flags(document, [sheet, model] if has_model_views else [sheet], frontend,
                             omitted_viewports, ambiguous, unverified_fonts)
         attributes = [
@@ -313,6 +383,8 @@ def export_sheets(dxf: Path, output: Path):
             "attributes": attributes, "flags": flags,
             "requested_fonts": requested_fonts, "unverified_fonts": unverified_fonts,
         })
+        if verified_fonts:
+            sheets[-1]["verified_fonts"] = verified_fonts
     if not sheets:
         raise ValueError("DWG has no drawable layout or model-space geometry")
     return sheets, unrendered
